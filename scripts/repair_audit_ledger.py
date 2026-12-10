@@ -16,6 +16,9 @@ if str(ROOT) not in sys.path:
 
 HORIZONS = ("1h", "4h", "1d", "1w", "1M")
 PERIODS = (("10d", 10), ("30d", 30), ("all-time", None))
+ACTIVE_HORIZON_STATUSES = {
+    "ACTIVE", "ON-TRACK", "SCENARIO A ACTIVE", "SCENARIO B ACTIVE",
+}
 
 
 def _float(value) -> float | None:
@@ -75,6 +78,15 @@ def _target(payload: dict, outcome: dict) -> float | None:
         close = payload.get("projected_close")
         exact = close.get("price") if isinstance(close, dict) else close
     return _float(exact)
+
+
+def _outcome_is_win(outcome: dict) -> bool:
+    return bool(
+        outcome.get("target_hit") or outcome.get("target_hit_ms")
+        or outcome.get("exact_target_touch_ms") or outcome.get("scenario_a_hit")
+        or outcome.get("call_hit") or outcome.get("scenario_a_right")
+        or outcome.get("verdict") == "MET"
+    )
 
 
 def _reconcile_outcome(payload: dict, outcome: dict) -> dict | None:
@@ -301,9 +313,8 @@ def _metric_rows(day_rows: list[dict], horizon_rows: dict[str, list[dict]],
                       if row.get("scored_ms") is not None
                       and isinstance(row.get("outcome"), dict)]
             wins = sum(
-                bool(_dict(row.get("outcome")).get("call_hit")
-                     or _dict(row.get("outcome")).get("scenario_a_right")
-                     or _dict(row.get("outcome")).get("verdict") == "MET")
+                bool(row.get("target_hit_ms")
+                     or _outcome_is_win(_dict(row.get("outcome"))))
                 for row in scored
             )
             misses = len(scored) - wins
@@ -377,6 +388,7 @@ def _repair_rows(store, day_rows: list[dict],
     counts = {
         "day_plans": 0, "horizon_plans": 0, "selfaudits": 0,
         "papu_calls": 0, "papu_lessons": 0, "unrepairable_rows": 0,
+        "horizon_rows_evaluated": 0, "duplicate_active_plans": 0,
     }
     for row in day_rows:
         payload, original = _dict(row.get("payload")), _dict(row.get("outcome"))
@@ -399,13 +411,19 @@ def _repair_rows(store, day_rows: list[dict],
                 if audit.get("source") == "horizon"
             }
         for row in rows:
+            closed_ms = _int(row.get("window_close_ms"))
+            if closed_ms <= 0 or closed_ms > now_ms:
+                continue
             payload, original = _dict(row.get("payload")), _dict(row.get("outcome"))
             corrected = _reconcile_outcome(payload, original)
             if corrected is None:
-                if 0 < _int(row.get("window_close_ms")) <= now_ms:
-                    counts["unrepairable_rows"] += 1
+                counts["unrepairable_rows"] += 1
                 continue
+            counts["horizon_rows_evaluated"] += 1
             target_hit_ms = row.get("target_hit_ms") or corrected.get("target_hit_ms")
+            if target_hit_ms is not None:
+                corrected["target_hit"] = True
+                corrected["target_hit_ms"] = target_hit_ms
             if corrected != original or target_hit_ms != row.get("target_hit_ms"):
                 counts["horizon_plans"] += 1
                 if apply:
@@ -439,6 +457,27 @@ def _repair_rows(store, day_rows: list[dict],
                                 "outcome": corrected, "source": "horizon"}
                     else:
                         counts["selfaudits"] += 1
+    active_by_window = {}
+    for horizon, rows in horizon_rows.items():
+        for row in rows:
+            opened = _int(row.get("window_open_ms"))
+            closed = _int(row.get("window_close_ms"))
+            status = str(row.get("status") or "").upper()
+            if (opened <= now_ms < closed and status in ACTIVE_HORIZON_STATUSES):
+                active_by_window.setdefault((horizon, opened), []).append(row)
+    for (horizon, opened), active_rows in active_by_window.items():
+        if len(active_rows) < 2:
+            continue
+        max_version = max(_int(row.get("version")) for row in active_rows)
+        older_rows = [
+            row for row in active_rows if _int(row.get("version")) < max_version
+        ]
+        if not older_rows:
+            continue
+        counts["duplicate_active_plans"] += len(older_rows)
+        if apply and store is not None:
+            store.supersede_qf_horizon_plan_versions(
+                horizon, opened, max_version)
     if papu_memory is not None:
         with papu_memory._lock:
             calls = papu_memory._rows(papu_memory._conn.execute(

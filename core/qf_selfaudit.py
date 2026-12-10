@@ -1140,7 +1140,11 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
     out["scenario_a_hits"] = sum(
-        1 for row in scored if row["outcome"].get("scenario_a_hit"))
+        1 for row in scored if (
+            row["outcome"].get("scenario_a_hit")
+            or row["outcome"].get("target_hit")
+            or row["outcome"].get("target_hit_ms")
+        ))
     out["scenario_b_recoveries"] = sum(
         1 for row in scored if row["outcome"].get("scenario_b_recovery"))
     out["double_failures"] = max(
@@ -1289,12 +1293,8 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     active = store.qf_horizon_plan(horizon, open_ms)
     if active is None or str(active.get("status") or "").upper() == "SUPERSEDED":
         raise RuntimeError(f"Could not persist an active {horizon} horizon plan.")
-    if drift_reason is not None and previous is not None:
-        store.update_qf_horizon_plan(
-            previous["id"], "SUPERSEDED", now_ms,
-            {"state": "SUPERSEDED", "reason": drift_reason,
-             "superseded_by_version": version},
-        )
+    if continuation:
+        store.supersede_qf_horizon_plan_versions(horizon, open_ms, version)
     return active
 
 

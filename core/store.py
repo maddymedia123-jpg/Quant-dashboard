@@ -1271,6 +1271,24 @@ class Store:
             row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
         return rows
 
+    def supersede_qf_horizon_plan_versions(self, horizon: str,
+                                           window_open_ms: int,
+                                           keep_version: int) -> int:
+        """Supersede older active versions without changing their scored audit fields."""
+        if int(keep_version) <= 0:
+            return 0
+        active_statuses = ("ACTIVE", "ON-TRACK", "SCENARIO A ACTIVE", "SCENARIO B ACTIVE")
+        placeholders = ",".join("?" for _ in active_statuses)
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_horizon_plans SET status='SUPERSEDED' "
+                "WHERE horizon=? AND window_open_ms=? AND version<? "
+                f"AND UPPER(TRIM(status)) IN ({placeholders}) RETURNING id",
+                (str(horizon), int(window_open_ms), int(keep_version), *active_statuses),
+            ))
+            self._conn.commit()
+        return len(rows)
+
     def qf_horizon_snapshot(self, now_ms: int, horizons: tuple[str, ...] | list[str]) -> dict[str, dict]:
         """One stored plan per horizon: the window covering now, or the newest written."""
         if not horizons:
