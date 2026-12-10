@@ -1742,6 +1742,58 @@ def test_superseded_weekly_plan_gets_active_reanchored_continuation(monkeypatch)
     store.close()
 
 
+def test_active_weekly_plan_reanchors_once_per_four_hour_candle_on_spot_drift(monkeypatch):
+    from types import SimpleNamespace
+
+    from core import qf_selfaudit
+    from core.store import Store
+
+    horizon_open, horizon_close = qf_horizons.window_bounds("1w", 1_700_100_000_000)
+    now = horizon_open + 10 * HOUR
+    spot = 120.0
+    market = SimpleNamespace(spot=SimpleNamespace(last=spot, frames={}))
+    store = Store(":memory:")
+    store.put_qf_horizon_plan(
+        "1w", horizon_open, horizon_close, now - HOUR, 0,
+        {
+            "origin": 100.0,
+            "step_breakdown": [{"high": 100.0, "low": 90.0}],
+            "projected_high": {"price": 110.0},
+            "projected_low": {"price": 90.0},
+        },
+        status="SCENARIO A ACTIVE",
+    )
+    generated = {
+        "available": True, "horizon": "1w", "origin": spot,
+        "projected_high": {"price": 140.0}, "projected_low": {"price": 100.0},
+        "step_breakdown": [{"high": 130.0, "low": 110.0}],
+    }
+    bundle_builds = []
+
+    def build_bundle(*args, **kwargs):
+        bundle_builds.append(kwargs)
+        assert kwargs["continuation_horizons"] == {"1w"}
+        return {"1w": generated}
+
+    monkeypatch.setattr(qf_horizons, "current_horizon_atr", lambda *_: 10.0)
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", build_bundle)
+
+    first = qf_selfaudit.ensure_horizon_plan(store, market, "1w", now)
+    second = qf_selfaudit.ensure_horizon_plan(store, market, "1w", now + HOUR)
+    versions = store.qf_horizon_plans("1w", limit=10)
+    original = next(row for row in versions if row["version"] == 0)
+
+    assert first["version"] == second["version"] == 1
+    assert first["status"] == "SCENARIO A ACTIVE"
+    assert first["payload"]["origin"] == spot
+    assert first["payload"]["continuation"]["reanchored_at_ms"] == now
+    assert original["status"] == "SUPERSEDED"
+    assert original["scored_ms"] is None
+    assert len(bundle_builds) == 1
+    assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
+    store.close()
+
+
 def test_horizon_ui_selects_highest_non_superseded_version():
     rows = [
         {"horizon": "1w", "window_open_ms": 10, "version": 1,

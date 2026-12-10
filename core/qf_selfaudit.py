@@ -1220,10 +1220,28 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     from core import qf_horizons
     open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
     previous = None
+    drift_reason = None
     if store is not None:
         previous = store.qf_horizon_plan(horizon, open_ms)
-        if previous is not None and str(previous.get("status") or "").upper() != "SUPERSEDED":
-            return previous
+        previous_status = str((previous or {}).get("status") or "").upper()
+        if previous is not None and previous_status != "SUPERSEDED":
+            if (horizon in ("1w", "1M")
+                    and previous_status in ("SCENARIO A ACTIVE", "ON-TRACK", "ACTIVE")
+                    and open_ms <= int(now_ms) < close_ms):
+                spot = getattr(getattr(m, "spot", None), "last", None)
+                try:
+                    spot = float(spot)
+                except (TypeError, ValueError, OverflowError):
+                    spot = None
+                if spot is not None and math.isfinite(spot) and spot > 0:
+                    drift_reason = qf_horizons.spot_drift_reanchor_reason(
+                        previous.get("payload") or {}, horizon,
+                        int(previous.get("version") or 0),
+                        int(previous.get("created_ms") or 0), int(now_ms), spot,
+                        qf_horizons.current_horizon_atr(m, horizon),
+                    )
+            if drift_reason is None:
+                return previous
     continuation = previous is not None
     if continuation and not open_ms <= int(now_ms) < close_ms:
         return previous
@@ -1271,6 +1289,12 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     active = store.qf_horizon_plan(horizon, open_ms)
     if active is None or str(active.get("status") or "").upper() == "SUPERSEDED":
         raise RuntimeError(f"Could not persist an active {horizon} horizon plan.")
+    if drift_reason is not None and previous is not None:
+        store.update_qf_horizon_plan(
+            previous["id"], "SUPERSEDED", now_ms,
+            {"state": "SUPERSEDED", "reason": drift_reason,
+             "superseded_by_version": version},
+        )
     return active
 
 

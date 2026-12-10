@@ -162,6 +162,75 @@ def _frame(m, horizon: str) -> pd.DataFrame | None:
     return df.copy()
 
 
+def current_horizon_atr(m, horizon: str) -> float | None:
+    """Return the latest ATR in the horizon's base-candle units."""
+    df = _frame(m, horizon)
+    if df is None or not {"high", "low", "close"}.issubset(df.columns):
+        return None
+    from core.indicators.volatility import atr
+
+    values = atr(df)
+    if values.empty or pd.isna(values.iloc[-1]):
+        return None
+    value = float(values.iloc[-1])
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def spot_drift_reanchor_reason(payload: dict, horizon: str, version: int,
+                               created_ms: int, now_ms: int, spot: float,
+                               current_atr: float | None) -> str | None:
+    """Identify a materially stale weekly or monthly step projection."""
+    if horizon not in ("1w", "1M"):
+        return None
+    window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
+    if not window_open_ms <= int(now_ms) < window_close_ms:
+        return None
+
+    interval_ms = 4 * HOUR_MS if horizon == "1w" else DAY_MS
+    continuation = payload.get("continuation")
+    if isinstance(continuation, Mapping):
+        reanchored_at_ms = continuation.get("reanchored_at_ms")
+        if (reanchored_at_ms is not None
+                and int(now_ms) // interval_ms == int(reanchored_at_ms) // interval_ms):
+            return None
+
+    steps = payload.get("step_breakdown") or []
+    candles = payload.get("projected_candles") or []
+    if not steps and not candles:
+        return None
+    step_anchor_ms = window_open_ms
+    if isinstance(continuation, Mapping):
+        step_anchor_ms = int(continuation.get("reanchored_at_ms") or window_open_ms)
+    elif payload.get("continuation") and payload.get("created_ms") is not None:
+        step_anchor_ms = int(payload["created_ms"])
+    step_ms = HORIZONS[horizon].projected_candle_ms
+    index = min(max((int(now_ms) - step_anchor_ms) // step_ms, 0),
+                max(len(steps), len(candles)) - 1)
+
+    step = steps[index] if index < len(steps) else {}
+    candle = candles[index] if index < len(candles) else {}
+    high_value = step.get("high")
+    low_value = step.get("low")
+    try:
+        projected_high = float(candle.get("high") if high_value is None else high_value)
+        projected_low = float(candle.get("low") if low_value is None else low_value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(projected_high) and math.isfinite(projected_low)
+            and projected_high >= projected_low and math.isfinite(float(spot))):
+        return None
+
+    if (int(version) == 0 and int(now_ms) - int(created_ms) > DAY_MS
+            and float(spot) > projected_high):
+        return "version 0 is over 24h old and spot is above the current projected step"
+    if current_atr is None or not math.isfinite(float(current_atr)) or current_atr <= 0:
+        return None
+    drift = max(projected_low - float(spot), float(spot) - projected_high, 0.0)
+    if drift > 1.5 * float(current_atr):
+        return "spot drifted more than 1.5 ATR outside the current projected step"
+    return None
+
+
 def _window_open_price(df: pd.DataFrame, window_open_ms: int,
                        bar_ms: int | None = None) -> float:
     timestamps = pd.to_numeric(df["timestamp"], errors="coerce")
