@@ -1204,12 +1204,31 @@ def _evidence_list(raw) -> list[str]:
     if isinstance(raw, (list, tuple)):
         return [str(e) for e in raw]
     try:
-        parsed = json.loads(raw)
+        parsed = _parse_ledger_json(raw)
     except (ValueError, TypeError):
         return ["(the stored evidence for this trap could not be read)"]
+    if parsed is None:
+        return []
     if isinstance(parsed, (list, tuple)):
         return [str(e) for e in parsed]
     return [str(parsed)]
+
+
+def _parse_ledger_json(text):
+    if not text or not str(text).strip():
+        return None
+    return json.loads(text)
+
+
+def select_active_horizon_plan(rows: list[dict], horizon: str,
+                               window_open_ms: int) -> dict | None:
+    candidates = [
+        row for row in rows
+        if row.get("horizon") == horizon
+        and int(row.get("window_open_ms") or 0) == int(window_open_ms)
+        and str(row.get("status") or "").upper() != "SUPERSEDED"
+    ]
+    return max(candidates, key=lambda row: int(row.get("version") or 0), default=None)
 
 
 HEAD_WORDS = {"ENGINEERED_TRAP": "engineered", "GENUINE_MOVE": "genuine move", "UNCLEAR": "unclear"}
@@ -1224,8 +1243,10 @@ def _detail(row) -> dict:
     if isinstance(raw, dict):
         return raw
     try:
-        parsed = json.loads(raw)
+        parsed = _parse_ledger_json(raw)
     except (ValueError, TypeError):
+        return {}
+    if parsed is None:
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -2960,12 +2981,19 @@ def _scenario_b_target(sim: dict) -> float | None:
 def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     """Master overview for a dedicated 1h/4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
+        if str((sim or {}).get("plan_status") or "").upper() == "SUPERSEDED":
+            return card_html(
+                "Horizon master overview",
+                "<p class='muted'>Re-anchoring... Active levels will appear as soon as the "
+                "current-window continuation is available.</p>",
+            )
         return card_html("Horizon master overview",
                          "<p class='muted'>Forecast unavailable: the required candle history is not present.</p>")
     from core.qf_alerts import at_label
     money = lambda x: fmt_num(x, 0, "$") if x is not None else "—"  # noqa: E731
     scenario_state = str(sim.get("plan_status") or "SCENARIO A ACTIVE")
-    if sim.get("horizon") == "1M" and scenario_state.upper() == "SUPERSEDED":
+    reanchoring = bool(sim.get("continuation"))
+    if scenario_state.upper() == "SUPERSEDED":
         now = int(now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000)
         outcome = sim.get("outcome") or {}
         invalidated = bool(
@@ -2976,6 +3004,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
         )
         if now < int(sim.get("window_close_ms") or 0) and not invalidated:
             scenario_state = "SCENARIO A ACTIVE"
+            reanchoring = True
     scenario_b_active = scenario_state.upper().startswith("SCENARIO B")
     active_view = sim.get("active_scenario_view") or {}
     summary_sim = sim
@@ -3022,6 +3051,8 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
         return "—" if value is None else f"{float(value):.3f}"
 
     body = "<div style='overflow-wrap: break-word; max-width: 100%;'>"
+    if reanchoring:
+        body += "<p class='muted'><strong>Re-anchoring...</strong> Showing levels recalculated from current spot for the remainder of this window.</p>"
     verdict = sim.get("previous_window_verdict") or {}
     if verdict:
         calibration = verdict.get("calibration") or {}

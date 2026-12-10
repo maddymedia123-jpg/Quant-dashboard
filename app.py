@@ -1526,7 +1526,16 @@ if screen == "qf":
     _qf_horizon_rows = {}
     for _existing_horizon in ("1M", "1w", "1d", "4h", "1h"):
         _existing_open = qf_horizons.candle_open_ms(_existing_horizon, now_ms)
-        _existing_row = store.qf_horizon_plan(_existing_horizon, _existing_open)
+        _existing_rows = store.qf_horizon_plans(
+            horizon=_existing_horizon, limit=10000)
+        _existing_row = panels.select_active_horizon_plan(
+            _existing_rows, _existing_horizon, _existing_open)
+        if _existing_row is None:
+            _existing_row = next(
+                (row for row in _existing_rows
+                 if int(row.get("window_open_ms") or 0) == _existing_open),
+                None,
+            )
         if _existing_row is not None:
             _qf_horizon_rows[_existing_horizon] = _existing_row
             _qf_existing_horizons[_existing_horizon] = {

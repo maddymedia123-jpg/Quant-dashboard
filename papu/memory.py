@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import pathlib
 import sqlite3
@@ -290,10 +291,56 @@ class PapuMemory:
 
     def graded_count(self, regime: str) -> int:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) FROM papu_calls WHERE regime=? AND status IN ('GRADED_MET','GRADED_MISSED')",
-                (regime,)).fetchone()
-        return int(row[0])
+            rows = self._rows(self._conn.execute(
+                "SELECT status, outcome_json FROM papu_calls WHERE regime=? "
+                "AND status IN ('GRADED_MET','GRADED_MISSED')",
+                (regime,)))
+        return sum(
+            1 for row in rows
+            if self._valid_graded_outcome(row.get("status"), row.get("outcome_json")))
+
+    @staticmethod
+    def _valid_graded_outcome(status: str | None, raw_outcome: str | None) -> bool:
+        if status not in ("GRADED_MET", "GRADED_MISSED") or not raw_outcome:
+            return False
+        try:
+            outcome = json.loads(raw_outcome)
+        except (TypeError, ValueError):
+            return False
+        if (not isinstance(outcome, dict) or outcome.get("audit_valid") is False
+                or outcome.get("verdict") not in ("MET", "MISSED")
+                or outcome.get("direction_hit") is None
+                or outcome.get("invalidation_held") is not True):
+            return False
+        try:
+            origin = float(outcome["origin"])
+            close = float(outcome["realized_close"])
+            high = float(outcome["realized_high"])
+            low = float(outcome["realized_low"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(value) for value in (origin, close, high, low)) or origin <= 0:
+            return False
+        bias = str(outcome.get("predicted_bias") or "").upper()
+        actual_bias = ("NEUTRAL" if abs(close - origin) <= origin * 0.001 else
+                       "BULLISH" if close > origin else "BEARISH")
+        expected_hit = (
+            bias in ("NEUTRAL", "RANGE") and actual_bias == "NEUTRAL"
+            or bias == actual_bias
+        )
+        if (outcome.get("actual_bias") != actual_bias
+                or bool(outcome.get("direction_hit")) != expected_hit):
+            return False
+        level = outcome.get("invalidation_level")
+        if level is not None:
+            try:
+                level = float(level)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            breached = low <= level if level < origin else high >= level
+            if breached:
+                return False
+        return True
 
     def add_lesson(self, call_id: str, regime: str, miss_reason: str,
                    lesson_text: str, requested_weight: float, created_ms: int) -> str | None:
@@ -302,6 +349,12 @@ class PapuMemory:
         weight = min(1.50, max(0.50, float(requested_weight)))
         lesson_id = str(uuid.uuid4())
         with self._lock:
+            row = self._conn.execute(
+                "SELECT status, outcome_json FROM papu_calls WHERE id=?",
+                (str(call_id),)).fetchone()
+            if (row is None or not self._valid_graded_outcome(row[0], row[1])
+                    or row[0] != "GRADED_MISSED"):
+                return None
             self._conn.execute(
                 "INSERT INTO papu_lessons "
                 "(id,call_id,regime,miss_reason,lesson_text,weight_delta,created_ms) "

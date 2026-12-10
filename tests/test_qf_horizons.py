@@ -1358,6 +1358,12 @@ def test_monthly_active_view_uses_locked_close_as_exact_target_and_hides_superse
     card = panels.qf_horizon_overview_html(sim, now_ms=now_ms)
     assert "Window status: <strong>SCENARIO A ACTIVE</strong>" in card
     assert "Window status: <strong>SUPERSEDED</strong>" not in card
+    assert "Re-anchoring..." in card
+
+    fallback = panels.qf_horizon_overview_html({
+        "available": False, "horizon": "1M", "plan_status": "SUPERSEDED",
+    }, now_ms=now_ms)
+    assert "Re-anchoring..." in fallback
 
 
 def test_horizon_sync_audit_and_nearest_opposing_parent_bridge():
@@ -1686,6 +1692,84 @@ def test_legacy_daily_horizon_anchor_is_not_rewritten_mid_window():
     assert row["payload"] == {"available": True, "horizon": "1d", "delegated": True}
     assert store.qf_horizon_plan("1d", opened)["version"] == 0
     assert all(item["status"] != "SUPERSEDED" for item in store.qf_horizon_plans("1d", 5))
+    store.close()
+
+
+def test_superseded_weekly_plan_gets_active_reanchored_continuation(monkeypatch):
+    from core import qf_selfaudit
+    from core.store import Store
+
+    market = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("1w", now)
+    market.spot.last = 125_000.0
+    for horizon in ("1w", "1M"):
+        _, horizon_close = qf_horizons.window_bounds(horizon, now)
+        rebuilt = qf_horizons.build_horizon(
+            horizon, market, now, continuation=True)
+        assert rebuilt["origin"] == market.spot.last
+        assert all(candle["timestamp_ms"] >= now
+                   and candle["end_ms"] <= horizon_close
+                   for candle in rebuilt["projected_candles"])
+    store = Store(":memory:")
+    store.put_qf_horizon_plan(
+        "1w", opened, closed, opened, 0,
+        {"available": True, "origin": 100.0}, status="SUPERSEDED")
+    generated = {
+        "available": True,
+        "horizon": "1w",
+        "origin": 125_000.0,
+        "initial_audit_baseline": {"origin": 100_000.0},
+        "projected_high": {"price": 130_000.0},
+        "projected_low": {"price": 120_000.0},
+    }
+
+    def build_bundle(*args, **kwargs):
+        assert kwargs["continuation_horizons"] == {"1w"}
+        return {"1w": generated}
+
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", build_bundle)
+    row = qf_selfaudit.ensure_horizon_plan(
+        store, market, "1w", now,
+        prebuilt_payload={"available": False})
+
+    assert row["version"] == 1
+    assert row["status"] == "SCENARIO A ACTIVE"
+    assert row["payload"]["origin"] == market.spot.last
+    assert row["payload"]["continuation"] == {
+        "reanchored_at_ms": now, "source_version": 0}
+    assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
+    store.close()
+
+
+def test_horizon_ui_selects_highest_non_superseded_version():
+    rows = [
+        {"horizon": "1w", "window_open_ms": 10, "version": 1,
+         "status": "SUPERSEDED"},
+        {"horizon": "1w", "window_open_ms": 10, "version": 0,
+         "status": "SCENARIO A ACTIVE"},
+        {"horizon": "1w", "window_open_ms": 10, "version": 2,
+         "status": "SCENARIO B ACTIVE"},
+    ]
+
+    assert panels.select_active_horizon_plan(rows, "1w", 10)["version"] == 2
+    assert panels.select_active_horizon_plan(rows[:1], "1w", 10) is None
+
+
+def test_horizon_snapshot_prefers_non_superseded_version_in_open_window():
+    from core.store import Store
+
+    store = Store(":memory:")
+    opened, closed, now = 1_700_000_000_000, 1_700_100_000_000, 1_700_050_000_000
+    store.put_qf_horizon_plan(
+        "1w", opened, closed, opened, 0, {"available": True},
+        status="SCENARIO A ACTIVE")
+    store.put_qf_horizon_plan(
+        "1w", opened, closed, opened + 1, 1, {"available": True},
+        status="SUPERSEDED")
+
+    assert store.qf_horizon_plan("1w", opened)["version"] == 1
+    assert store.qf_horizon_snapshot(now, ("1w",))["1w"]["version"] == 0
     store.close()
 
 
@@ -2737,7 +2821,8 @@ def test_calibrated_sigma_multiplier_adapts_and_stays_bounded():
             store.put_qf_selfaudit(
                 "horizon", horizon, index + 1, 0, index + 1,
                 {"actual_high": 100 + 50 * ratio, "actual_low": 100 - 50 * ratio,
-                 "projected_high": 150, "projected_low": 50}, "graded")
+                 "projected_high": 150, "projected_low": 50,
+                 "verdict": "MET"}, "graded")
 
     add_rows("4h", [1.1, 1.2, 1.3])
     add_rows("1d", [0.5, 0.6])
@@ -2746,6 +2831,32 @@ def test_calibrated_sigma_multiplier_adapts_and_stays_bounded():
     assert get_calibrated_sigma_multiplier(store, "4h")["sigma_multiplier"] == 1.1266
     assert get_calibrated_sigma_multiplier(store, "1d")["sigma_multiplier"] == 0.85
     assert get_calibrated_sigma_multiplier(store, "1w")["sigma_multiplier"] == 1.15
+    store.close()
+
+
+def test_calibration_ignores_ungraded_duplicate_and_invalid_legacy_audits():
+    from core.qf_selfaudit import get_calibrated_sigma_multiplier
+    from core.store import Store
+
+    store = Store(":memory:")
+    valid = {
+        "actual_high": 160.0, "actual_low": 40.0,
+        "projected_high": 150.0, "projected_low": 50.0,
+        "verdict": "MET",
+    }
+    store.put_qf_selfaudit("horizon", "1w", 100, 0, 100, valid, "valid")
+    store.put_qf_selfaudit(
+        "horizon", "1w", 99, 0, 99,
+        {key: value for key, value in {
+            **valid, "actual_high": 300.0}.items() if key != "verdict"}, "ungraded")
+    store.put_qf_selfaudit(
+        "horizon", "1w", 98, 0, 98,
+        {**valid, "audit_valid": False, "actual_high": 300.0}, "invalid")
+
+    calibration = get_calibrated_sigma_multiplier(store, "1w")
+
+    assert calibration["samples"] == 1
+    assert calibration["sigma_multiplier"] == 1.05
     store.close()
 
 
@@ -2864,7 +2975,8 @@ def test_one_closed_window_adapts_sigma_and_directional_drift():
         "horizon", "4h", 1, 0, 1,
         {"actual_high": 160.0, "actual_low": 40.0,
          "projected_high": 150.0, "projected_low": 50.0,
-         "actual_close": 106.0, "projected_close": 100.0}, "graded")
+         "actual_close": 106.0, "projected_close": 100.0,
+         "verdict": "MET"}, "graded")
 
     calibration = get_calibrated_sigma_multiplier(store, "4h")
     assert calibration["sigma_multiplier"] == 1.05
@@ -2883,7 +2995,8 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
             store.put_qf_selfaudit(
                 "horizon", horizon, index + 1, 0, index + 1,
                 {"actual_high": 160.0, "actual_low": 40.0,
-                 "projected_high": 150.0, "projected_low": 50.0}, "graded")
+                 "projected_high": 150.0, "projected_low": 50.0,
+                 "verdict": "MET"}, "graded")
 
     bundle = qf_horizons.build_horizon_bundle(
         _market(), 1_700_100_000_000, _daily_plan(), store=store)

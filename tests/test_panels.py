@@ -53,6 +53,13 @@ def test_panels_render_strings_and_squeeze_banner():
     assert banner and "SQUEEZE" in banner
 
 
+def test_ledger_json_parser_ignores_empty_http_text():
+    assert panels._parse_ledger_json("") is None
+    assert panels._parse_ledger_json("  \n") is None
+    assert panels._evidence_list("  ") == []
+    assert panels._detail({"detail": "  "}) == {}
+
+
 def test_options_feed_status_exposes_fallback_source_and_primary_failure():
     m = _market()
     m.options = OptionsSnapshot(source="okx", error="Deribit failed (TimeoutError); OKX succeeded")

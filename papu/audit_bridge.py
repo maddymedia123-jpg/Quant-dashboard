@@ -1,10 +1,41 @@
 """Papu-only outcome grading and small audit bridges."""
 from __future__ import annotations
 
+import math
+
 BAR_MS = {"1h": 3_600_000, "15m": 900_000}
 
 
+def _valid_call_for_audit(call: dict) -> bool:
+    try:
+        start = int(call.get("window_open_ms") or 0)
+        end = int(call.get("window_close_ms") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    bias = str(call.get("primary_bias") or "").upper()
+    if start <= 0 or end <= start or bias not in ("BULLISH", "BEARISH", "NEUTRAL", "RANGE"):
+        return False
+    try:
+        confluence = call.get("confluence") or {}
+        if not isinstance(confluence, dict):
+            return False
+        raw_origin = confluence.get("origin")
+        origin = float(raw_origin) if raw_origin is not None else None
+        upper = float(call["upper_bound"]) if call.get("upper_bound") is not None else None
+        lower = float(call["lower_bound"]) if call.get("lower_bound") is not None else None
+        invalidation = (
+            float(call["invalidation_level"])
+            if call.get("invalidation_level") is not None else None)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    values = [value for value in (origin, upper, lower, invalidation) if value is not None]
+    return (all(math.isfinite(value) and value > 0.0 for value in values)
+            and (upper is None or lower is None or upper > lower))
+
+
 def _grade_one(call: dict, frames: dict, now_ms: int) -> dict | None:
+    if not _valid_call_for_audit(call):
+        return None
     start = int(call.get("window_open_ms") or 0)
     end = int(call.get("window_close_ms") or 0)
     if not start or not end or end > int(now_ms):
@@ -34,13 +65,20 @@ def _grade_one(call: dict, frames: dict, now_ms: int) -> dict | None:
     upper_hit = upper is not None and high >= float(upper) * 0.995
     lower_hit = lower is not None and low <= float(lower) * 1.005
     bias = str(call.get("primary_bias") or "").upper()
-    actual_bias = "BULLISH" if close > origin else "BEARISH" if close < origin else "NEUTRAL"
-    direction_hit = bias == actual_bias
+    neutral_tolerance = max(abs(origin) * 0.001, 1e-8)
+    actual_bias = ("NEUTRAL" if abs(close - origin) <= neutral_tolerance else
+                   "BULLISH" if close > origin else "BEARISH")
+    direction_hit = (
+        bias in ("NEUTRAL", "RANGE") and actual_bias == "NEUTRAL"
+        or bias == actual_bias
+    )
     invalidation = call.get("invalidation_level")
     invalidation_held = True
     if invalidation is not None:
-        invalidation_held = (low > float(invalidation) if bias == "BULLISH"
-                             else high < float(invalidation))
+        invalidation = float(invalidation)
+        invalidation_held = (
+            low > invalidation if bias == "BULLISH" or invalidation < origin
+            else high < invalidation)
     upper_error_pct = (round((high - float(upper)) / float(upper) * 100.0, 4)
                        if upper not in (None, 0) else None)
     lower_error_pct = (round((low - float(lower)) / float(lower) * 100.0, 4)
@@ -73,6 +111,7 @@ def _grade_one(call: dict, frames: dict, now_ms: int) -> dict | None:
         "origin": round(origin, 2),
         "window_open_ms": start,
         "window_close_ms": end,
+        "audit_valid": True,
         "mistake": "; ".join(issues) if issues else None,
         "lesson": ("The directional script and hard invalidation held." if not issues else
                    "Review: " + "; ".join(issues) + "."),
@@ -96,7 +135,8 @@ def grade_due_calls(memory, frames: dict, now_ms: int) -> list[dict]:
                 study_grades.append({"card_id": str(card_id), **grade})
         graded.append({"id": call["id"], "outcome": outcome,
                        "study_grades": study_grades})
-        if outcome["verdict"] == "MISSED":
+        if (outcome["verdict"] == "MISSED" and outcome.get("audit_valid")
+                and outcome.get("invalidation_held")):
             prior = memory.lessons(limit=500)
             regime_weights = [float(row["weight_delta"]) for row in prior
                               if row.get("regime") == call.get("regime")]

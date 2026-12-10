@@ -177,6 +177,7 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
 
 def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):
     memory = PapuMemory(path=tmp_path / "memory.sqlite", secrets={})
+    call_ids = []
     for index in range(5):
         call = {
             "horizon_mode": "INTRADAY", "window_open_ms": 1000 + index * 100,
@@ -187,11 +188,23 @@ def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):
             "confluence": {}, "created_ms": 1000 + index * 100,
         }
         call_id = memory.add_call(call)
-        assert memory.record_grade(call_id, {"verdict": "MET"}, 3000 + index)
+        call_ids.append(call_id)
+        verdict = "MISSED" if index == 0 else "MET"
+        assert memory.record_grade(call_id, {
+            "verdict": verdict, "audit_valid": True,
+            "direction_hit": True, "invalidation_held": True,
+            "predicted_bias": "BULLISH", "actual_bias": "BULLISH",
+            "origin": 100.0, "realized_close": 101.0,
+            "realized_high": 102.0, "realized_low": 99.0,
+            "invalidation_level": 90.0,
+        }, 3000 + index)
     assert memory.graded_count("RANGE") == 5
-    memory.add_lesson("missed-call", "RANGE", "miss", "lesson", 1.8, 4000)
-    memory.add_lesson("missed-call-2", "RANGE", "miss", "lesson", 0.1, 4001)
+    memory.add_lesson(call_ids[0], "RANGE", "miss", "lesson", 1.8, 4000)
+    memory.add_lesson(call_ids[0], "RANGE", "miss", "lesson", 0.1, 4001)
     assert [row["weight_delta"] for row in reversed(memory.lessons())] == [1.5, 0.5]
+    assert not memory._valid_graded_outcome(
+        "GRADED_MISSED",
+        '{"verdict":"MISSED","audit_valid":true,"direction_hit":false,"invalidation_held":false}')
     memory.close()
 
 

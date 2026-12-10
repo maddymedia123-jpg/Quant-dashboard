@@ -1208,6 +1208,16 @@ class Store:
             self._conn.commit()
         return bool(rows)
 
+    def repair_qf_plan_audit(self, plan_id: int, outcome: dict,
+                             scored_ms: int) -> bool:
+        """Replace an existing daily-plan audit outcome during an explicit ledger repair."""
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_plans SET scored_ms=?, outcome=? WHERE id=? RETURNING id",
+                (int(scored_ms), _qf_json(outcome), int(plan_id))))
+            self._conn.commit()
+        return bool(rows)
+
     def put_qf_horizon_forecast(self, horizon: str, window_open_ms: int, window_close_ms: int,
                                 created_ms: int, payload: dict) -> int | None:
         """Persist once per horizon window; no automatic replacement/spam."""
@@ -1270,6 +1280,7 @@ class Store:
             "WITH ranked AS ("
             "SELECT *, ROW_NUMBER() OVER (PARTITION BY horizon ORDER BY "
             "CASE WHEN window_open_ms <= ? AND window_close_ms > ? THEN 0 ELSE 1 END, "
+            "CASE WHEN UPPER(status)='SUPERSEDED' THEN 1 ELSE 0 END, "
             "window_open_ms DESC, version DESC) AS snapshot_rank "
             f"FROM qf_horizon_plans WHERE horizon IN ({placeholders})) "
             "SELECT * FROM ranked WHERE snapshot_rank=1"
@@ -1324,6 +1335,18 @@ class Store:
                 (str(status), str(status), int(target_hit_ms) if target_hit_ms is not None else None,
                  encoded_outcome,
                  int(score), int(now_ms), int(plan_id))))
+            self._conn.commit()
+        return bool(rows)
+
+    def repair_qf_selfaudit(self, source: str, horizon: str,
+                            window_open_ms: int, version: int,
+                            outcome: dict, lesson: str) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_selfaudit SET outcome=?, lesson=? WHERE source=? AND horizon=? "
+                "AND window_open_ms=? AND version=? RETURNING id",
+                (_qf_json(outcome), str(lesson), str(source), str(horizon),
+                 int(window_open_ms), int(version))))
             self._conn.commit()
         return bool(rows)
 

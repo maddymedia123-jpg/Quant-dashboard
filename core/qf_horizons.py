@@ -1860,11 +1860,13 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
 
 def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                          existing_horizons: dict[str, dict] | None = None,
-                         store=None) -> dict[str, dict]:
+                         store=None,
+                         continuation_horizons: set[str] | None = None) -> dict[str, dict]:
     """Build the five QF horizons in high-to-low order so lower views inherit locked parent bias."""
     bundle: dict[str, dict] = {}
     newly_built: set[str] = set()
     locked_horizons: set[str] = set()
+    continuations = set(continuation_horizons or ())
     parent_order = {
         "1M": (), "1w": ("1M",), "1d": ("1w", "1M"),
         "4h": ("1d", "1w", "1M"),
@@ -1874,14 +1876,18 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         existing = (existing_horizons or {}).get(horizon)
         context = {key: bundle[key] for key in parent_order[horizon] if key in bundle}
         if existing and existing.get("available"):
-            bundle[horizon] = json_safe_copy(existing)
             status = str(existing.get("plan_status") or existing.get("status") or "")
-            if status:
-                apply_active_scenario(bundle[horizon], status, context)
-            locked_horizons.add(horizon)
-            continue
+            if status.upper() == "SUPERSEDED":
+                continuations.add(horizon)
+            else:
+                bundle[horizon] = json_safe_copy(existing)
+                if status:
+                    apply_active_scenario(bundle[horizon], status, context)
+                locked_horizons.add(horizon)
+                continue
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
-                            higher_tf_context=context, store=store)
+                            higher_tf_context=context, store=store,
+                            continuation=horizon in continuations)
         bundle[horizon] = sim
         newly_built.add(horizon)
     directions = {key: str(value.get("directional_regime") or "neutral").lower()
@@ -1903,7 +1909,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         sim["higher_tf_alignment"] = alignment
         sim["higher_tf_drift_scale"] = scale
         candles = sim.get("projected_candles") or []
-        if candles:
+        if candles and not sim.get("continuation"):
             new_times = _anchor_projected_candle_times(horizon, candles, now_ms)
             interval = HORIZONS[horizon].projected_candle_ms
             _, window_end = window_bounds(horizon, now_ms)
@@ -2211,7 +2217,8 @@ def build_daily_decision(bundle: dict[str, dict], market, store,
 
 
 def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
-                  higher_tf_context: dict[str, dict] | None = None, store=None) -> dict:
+                  higher_tf_context: dict[str, dict] | None = None, store=None,
+                  continuation: bool = False) -> dict:
     """Build one horizon with the same Monte Carlo engine and top-down context."""
     if horizon not in HORIZONS:
         raise KeyError(f"unknown horizon {horizon}")
@@ -2252,7 +2259,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
                 f"needs at least 3 {spec.base_candle} candles"}
     spot = float(getattr(getattr(m, "spot", None), "last", None) or df["close"].iloc[-1])
     window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
-    origin = _window_open_price(df, window_open_ms, spec.bar_ms)
+    origin = (spot if continuation
+              else _window_open_price(df, window_open_ms, spec.bar_ms))
     if not math.isfinite(origin) or origin <= 0.0:
         return {
             "available": False,
@@ -2413,6 +2421,11 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             next_month = datetime(d.year, d.month + 1, 1, tzinfo=timezone.utc)
         days = max(28, (next_month - d.replace(day=1)).days)
         steps = max(4, min(5, int(math.ceil(days / 7.0))))
+    if continuation:
+        remaining_steps = max(
+            1, int(math.ceil(max(window_close_ms - int(now_ms), 1)
+                             / spec.projected_candle_ms)))
+        steps = min(steps, remaining_steps)
     substeps = spec.substeps
     total_substeps = steps * substeps
     repeated = np.repeat(np.asarray(sigmas[:steps]) / math.sqrt(substeps), substeps)
@@ -2449,9 +2462,10 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     log_path = np.concatenate([np.zeros((PATHS, 1)), np.cumsum(log_moves, axis=1)], axis=1)
     prices = origin * np.exp(log_path)
 
-    timestamp_steps = [window_open_ms]
+    projection_start_ms = int(now_ms) if continuation else window_open_ms
+    timestamp_steps = [projection_start_ms]
     for step in range(steps):
-        step_start = window_open_ms + step * spec.projected_candle_ms
+        step_start = projection_start_ms + step * spec.projected_candle_ms
         step_end = min(step_start + spec.projected_candle_ms, window_close_ms)
         if step_end <= step_start:
             step_end = step_start + spec.projected_candle_ms
@@ -2610,6 +2624,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "15m" if horizon == "1h" else "1h" if horizon == "4h" else
             "4h" if horizon == "1d" else "1d" if horizon == "1w" else "1w"),
         "created_ms": int(now_ms),
+        "continuation": bool(continuation),
         "initial_audit_baseline": {
             "origin": round(origin, 2),
             "window_open_ms": window_open_ms,
@@ -2705,7 +2720,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "higher_tf_drift_scale": drift_scale,
         "factor_attribution": {
             "net_score": round(net_score, 3),
-            "regime": regime,
+            "regime": ("bullish" if round(net_score, 3) > 0.0 else
+                           "bearish" if round(net_score, 3) < 0.0 else "neutral"),
             "weights": {
                 name: float(factor.get("weight", FACTOR_WEIGHTS.get(name, 0.0)))
                 for name, factor in factors.items()
