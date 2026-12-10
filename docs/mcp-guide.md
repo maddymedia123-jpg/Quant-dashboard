@@ -36,6 +36,8 @@ Trap Intelligence is Hammad's BTC dashboard, read from the Gate.io BTC_USDT perp
 
 **recon_windows** returns a desk's last anchored windows: `bias`, `margin` (bull points minus bear points), `confidence`, `trap`, `price`, `reasoning` (the rubric: points by domain and by item for each side, trap_probabilities, the handshake with the other desks, notes, degraded flag), `side_notes` added during the window, and `score` once the window closed (realised move, direction_hit, trap_hit, Brier scores).
 
+**market_snapshot** is the single-call current-state read: `horizon_plans` maps 1h, 4h, 1d, 1w and 1M to the plan covering now (or the newest written), and the other fields contain `plan_status`, the latest `order_book`, active `traps` and the ten newest `recent_alerts`. Missing stored data is returned as `{"available": false, "reason": "no_stored_row"}`. This tool and the other store readers use the read-only store and a shared 15-second cache.
+
 ## 3. How to read the day plan
 
 **Regime.** Bullish expansion, bearish expansion, or neutral / range-bound. It comes from the lean, a score from -1 to +1. The day is neutral when the lean is weaker than 0.20, or weaker than 0.35 while volatility is compressed. An engineered trap active on the 4h forces the day neutral. A neutral day gets no direction, only a box.

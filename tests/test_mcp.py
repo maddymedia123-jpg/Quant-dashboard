@@ -3,6 +3,8 @@ bearer-guarded HTTP app."""
 import asyncio
 import json
 import os
+import threading
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -231,13 +233,14 @@ def test_the_server_lists_the_tools_serves_the_guide_both_ways_and_guards_http(s
     import mcp_server
     srv = mcp_server.build(store)
     tools = asyncio.run(srv.list_tools())
-    assert sorted(t.name for t in tools) == sorted([*mcp_tools.TOOLS, "how_to_read"])
+    assert sorted(t.name for t in tools) == sorted([*mcp_tools.TOOLS, "how_to_read", "market_snapshot"])
     assert all(t.description for t in tools), "every tool explains itself"
     # chat connectors (Claude, ChatGPT) give the model tools and not resources: the guide is a tool as well
     got = asyncio.run(srv.call_tool("how_to_read", {}))
     body = got.content[0].text
     assert body.startswith("# How to read") and "House rules" in body and "## 2. The tools" in body, body[:120]
     assert "how_to_read" in mcp_server.INSTRUCTIONS, "the server tells a new client to read the guide first"
+    assert "market_snapshot" in mcp_server.INSTRUCTIONS
     res = asyncio.run(srv.list_resources())
     assert [str(r.uri) for r in res] == ["guide://how-to-read"]
     text = asyncio.run(srv.read_resource("guide://how-to-read"))
@@ -359,7 +362,7 @@ def test_server_compact_defaults_and_explicit_full_payload(seeded, monkeypatch):
 
     def todays_plan(_store, _day_utc):
         calls["today"] += 1
-        return {"tradingview_chart_payload": bulky}
+        return {"available": True, "tradingview_chart_payload": bulky}
 
     def horizon_plans(_store, _horizon, _limit, now_ms=None, compact=True):
         calls["horizons"] += 1
@@ -386,3 +389,92 @@ def test_server_compact_defaults_and_explicit_full_payload(seeded, monkeypatch):
     compact_size = len(json.dumps(today_compact, separators=(",", ":")))
     assert compact_size < full_size * 0.15
     assert calls == {"today": 1, "horizons": 1}
+
+
+def test_missing_mcp_rows_return_cleanly_without_market_or_http_calls(tmp_path, monkeypatch):
+    import mcp_server
+    from core.data import market
+
+    writer = Store(tmp_path / "empty.sqlite")
+    writer.close()
+    store = Store(tmp_path / "empty.sqlite", readonly=True)
+    srv = mcp_server.build(store)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("MCP read attempted live market/network access")
+
+    monkeypatch.setattr(market, "load_market", forbidden)
+    monkeypatch.setattr(market.httpx, "AsyncClient", forbidden)
+
+    names = ("todays_plan", "plan_status", "horizon_plans", "horizon_plan", "order_book", "traps",
+             "recent_alerts", "desk_anchors", "desk_calls", "recon_windows", "forecast_record", "monday_plan")
+
+    async def call_all():
+        results = await asyncio.gather(*(srv.call_tool(name, {}) for name in names))
+        return [json.loads(result.content[0].text) for result in results]
+
+    assert asyncio.run(call_all()) == [{"available": False, "reason": "no_stored_row"}] * len(names)
+    store.close()
+
+
+def test_market_snapshot_returns_current_store_rows_in_one_call(seeded, monkeypatch):
+    import mcp_server
+
+    store, _ = seeded
+    active_trap_id = store.put_trap(
+        category="live", side="bear_trap", timeframe="4h", level=80_800.0, invalidation=81_000.0,
+        plays_out=79_900.0, declared_ms=NOW, score=61.0, head_call="TEST", evidence=["stored"])
+    for horizon, duration in (("1h", H), ("1w", 7 * 24 * H), ("1M", 30 * 24 * H)):
+        assert store.put_qf_horizon_plan(horizon, NOW, NOW + duration, NOW, 0, {"origin": 80_000.0})
+    for index in range(12):
+        assert store.add_market_alert(NOW + 2 * H + index, "snapshot", f"snapshot:{index}", f"alert {index}", None)
+    monkeypatch.setattr(mcp_server.time, "time", lambda: NOW / 1000)
+    srv = mcp_server.build(store)
+
+    async def call():
+        result = await srv.call_tool("market_snapshot", {})
+        return json.loads(result.content[0].text)
+
+    result = asyncio.run(call())
+    assert result["available"] is True
+    assert result["horizon_plans"]["4h"]["available"] is True
+    assert result["horizon_plans"]["4h"]["covers_now"] is True
+    assert result["horizon_plans"]["1d"]["available"] is True
+    assert all(result["horizon_plans"][horizon]["covers_now"] for horizon in ("1h", "1w", "1M"))
+    assert result["plan_status"]["active"]["version"] == 0
+    assert result["order_book"]["depth"]["mid"] == 80_000.0
+    assert result["traps"]["traps"][0]["id"] == active_trap_id
+    assert len(result["recent_alerts"]["alerts"]) == 10
+    assert result["recent_alerts"]["alerts"][0]["headline"] == "alert 11"
+
+
+def test_parallel_mcp_reads_share_one_serialized_store_access(seeded, monkeypatch):
+    import mcp_server
+
+    store, _ = seeded
+    active = 0
+    maximum_active = 0
+    calls = 0
+    state_lock = threading.Lock()
+
+    def slow_read(_store, limit):
+        nonlocal active, maximum_active, calls
+        with state_lock:
+            active += 1
+            calls += 1
+            maximum_active = max(maximum_active, active)
+        time.sleep(0.03)
+        with state_lock:
+            active -= 1
+        return {"alerts": [], "limit": limit}
+
+    monkeypatch.setattr(mcp_tools, "recent_alerts", slow_read)
+    srv = mcp_server.build(store)
+
+    async def call_parallel():
+        return await asyncio.gather(*(srv.call_tool("recent_alerts", {"limit": 7}) for _ in range(16)))
+
+    results = asyncio.run(call_parallel())
+    assert len(results) == 16
+    assert calls == 1, "the first read is cached while concurrent calls wait on the shared lock"
+    assert maximum_active == 1

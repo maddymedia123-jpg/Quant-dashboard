@@ -1261,6 +1261,30 @@ class Store:
             row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
         return rows
 
+    def qf_horizon_snapshot(self, now_ms: int, horizons: tuple[str, ...] | list[str]) -> dict[str, dict]:
+        """One stored plan per horizon: the window covering now, or the newest written."""
+        if not horizons:
+            return {}
+        placeholders = ",".join("?" for _ in horizons)
+        query = (
+            "WITH ranked AS ("
+            "SELECT *, ROW_NUMBER() OVER (PARTITION BY horizon ORDER BY "
+            "CASE WHEN window_open_ms <= ? AND window_close_ms > ? THEN 0 ELSE 1 END, "
+            "window_open_ms DESC, version DESC) AS snapshot_rank "
+            f"FROM qf_horizon_plans WHERE horizon IN ({placeholders})) "
+            "SELECT * FROM ranked WHERE snapshot_rank=1"
+        )
+        args = (int(now_ms), int(now_ms), *horizons)
+        with self._lock:
+            rows = _rows(self._conn.execute(query, args))
+        out = {}
+        for row in rows:
+            row.pop("snapshot_rank", None)
+            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
+            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+            out[row["horizon"]] = row
+        return out
+
     def qf_horizon_plan_due(self, now_ms: int) -> list[dict]:
         with self._lock:
             rows = _rows(self._conn.execute(
