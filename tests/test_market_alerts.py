@@ -210,8 +210,8 @@ def test_no_test_can_reach_a_real_channel(_no_real_alerts, monkeypatch):
 
 
 # ---------- the page ----------
-def test_the_page_logs_alerts_but_never_sends_from_fixtures(monkeypatch, tmp_path, _no_real_alerts):
-    """Offline fixtures are not the market: the page detects and logs, and does not dispatch."""
+def test_page_render_does_not_mutate_alert_or_cascade_ledgers(monkeypatch, tmp_path, _no_real_alerts):
+    """Alert and cascade ledger changes belong to the background worker, not a page render."""
     monkeypatch.setenv("TI_OFFLINE_FIXTURES", "1")
     monkeypatch.setenv("TI_DATA_DIR", str(tmp_path))
     import streamlit as st
@@ -234,10 +234,9 @@ def test_the_page_logs_alerts_but_never_sends_from_fixtures(monkeypatch, tmp_pat
     logged = s.market_alerts()
     states = [s.swap_cascade_state(d, "Z", NOW) for d in ("live", "intraday", "weekly", "monthly")]
     s.close()
-    assert "trap:1:declared" in {r["dedup_key"] for r in logged}, logged
-    assert not any(r["kind"] in ("cascade", "shift") for r in logged), "cascade changes are context, not alerts"
-    assert all(st_ != "Z" for st_ in states), "the cascade states are still recorded"
-    assert all(r["notified"] == 0 for r in logged) and _no_real_alerts == [], "logged, never sent"
+    assert logged == []
+    assert states == ["Z"] * 4
+    assert _no_real_alerts == []
 
 
 # ---------- the important cascade changes, held ----------

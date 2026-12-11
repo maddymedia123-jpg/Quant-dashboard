@@ -416,6 +416,16 @@ def plan_headline(plan: dict, live: dict | None = None, title: str = "DAY PLAN",
     if plan.get("event_regime"):
         lines.append(f"{plan['event_regime'].get('note')}.")
     lines += [directive_sentence(plan), range_line(plan)]
+    from core import qf_tree
+    timeline = qf_tree.timeline_tree(
+        plan, int(now_ms if now_ms is not None else
+                  plan.get("created_ms") or plan.get("day_ms") or 0))
+    for node in timeline:
+        if node.get("path_text"):
+            lines.append(
+                f"{window_label(int(node['start_ms']), int(node['end_ms']))}: "
+                f"{node['path_text']}"
+            )
     for extra in (now_next_line(plan, now_ms), busiest_line(plan), trade_line(plan)):
         if extra:
             lines.append(extra)
@@ -656,6 +666,7 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
     from core import qf_horizons, qf_selfaudit
     from datetime import datetime, timezone
 
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     if datetime.fromtimestamp(now_ms / 1000, timezone.utc).year < 2000:
         return []
 
@@ -835,6 +846,8 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
     """Make today's plan if there is none, replace it when invalidated, audit it, score what has ended.
     Returns the alert events this pass found; the caller logs them in the ledger, which keeps them once.
     `weekly` (the Weekly desk's analysis) writes the Sticky Monday Master Plan on the week's first pass."""
+    from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     frames = m.spot.frames or {}
     h1 = frames.get("1h")
     price = m.spot.last
@@ -867,7 +880,9 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
         plan["preflight"] = pre
         plan["quantitative"] = _velocity_context(store, m, now_ms, plan)
         if _publish(store, plan):
-            events.append(Event("qf_plan", _key(plan, "plan"), plan_headline(plan, live_record(store)), plan["origin"]))
+            events.append(Event(
+                "qf_plan", _key(plan, "plan"),
+                plan_headline(plan, live_record(store), now_ms=now_ms), plan["origin"]))
         plans = store.qf_plans(day)
 
     active = next((r for r in reversed(plans) if r["status"] == "active"), None)

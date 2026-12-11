@@ -1,10 +1,8 @@
-"""The work every pass does whoever runs it: the dashboard on a page load, or the 24/7 worker each minute.
+"""The background worker's periodic ledger, settlement, and alert-processing pipeline.
 
-Alerting, scoring and trap settlement used to live inside app.py, so they only ran while somebody had the
-page open - a 4h close, a stop or a TRAP call at night went unseen. They are here now, called by both,
-so the page and the worker cannot drift apart. Two senders are safe because every send goes through the
-store's one-statement claim (UPDATE ... RETURNING): whichever claims an alert first sends it, the other
-finds nothing.
+Alerting, scoring, and trap settlement run independently of dashboard page views, so a 4h close, a stop,
+or a TRAP call is processed even when nobody has the page open. The dashboard reads persisted results;
+the worker owns these state changes and sends.
 
 Each step fails on its own and is reported, never raised: a pass that stops halfway would skip the alerts
 after the failing step."""
@@ -30,6 +28,8 @@ def ledger(store, m, analyses: dict, now_ms: int, classification: str | None = N
            result: PassResult | None = None) -> PassResult:
     """Anchor each desk's call, score what is due, settle the traps price has answered, and score every
     war-room window whose candle has closed."""
+    from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     from core.accuracy import score_due_calls, score_plans, score_reports
     from core.agents.recon_profiles import PROFILES
     from core.agents.trap_desk import settle
@@ -121,6 +121,8 @@ def market_alerts(store, m, analyses: dict, now_ms: int, secrets: dict, may_send
                   result: PassResult | None = None) -> PassResult:
     """Detect, log once (the ledger's unique key), then claim and send. Detection runs even when sending
     is off, so nothing is lost; the claim decides who sends."""
+    from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     r = result or PassResult()
     try:
         for e in market_events(store, m, analyses, now_ms):

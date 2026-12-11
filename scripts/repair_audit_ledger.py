@@ -85,7 +85,7 @@ def _outcome_is_win(outcome: dict) -> bool:
         outcome.get("target_hit") or outcome.get("target_hit_ms")
         or outcome.get("exact_target_touch_ms") or outcome.get("scenario_a_hit")
         or outcome.get("call_hit") or outcome.get("scenario_a_right")
-        or outcome.get("verdict") == "MET"
+        or outcome.get("verdict") in ("HIT", "MET")
     )
 
 
@@ -137,7 +137,14 @@ def _reconcile_outcome(payload: dict, outcome: dict) -> dict | None:
         or invalidation.get("above") is not None
         and high >= float(invalidation["above"])
     )
+    invalidation_a_breached = bool(
+        invalidation.get("below") is not None
+        and actual_close <= float(invalidation["below"])
+        or invalidation.get("above") is not None
+        and actual_close >= float(invalidation["above"])
+    )
     fixed["invalidation_held"] = bool(invalidation_held)
+    fixed["invalidation_a_breached"] = invalidation_a_breached
     fixed["invalidation_wick_touched"] = not invalidation_held
 
     target = _target(payload, outcome)
@@ -183,11 +190,17 @@ def _reconcile_outcome(payload: dict, outcome: dict) -> dict | None:
         issues.append("sequence_miss")
     if fixed.get("volatility_tier_hit") is False:
         issues.append("volatility_tier_miss")
-    fixed["call_hit"] = not issues
-    fixed["verdict"] = (
-        "INVALIDATED" if not invalidation_held or outcome.get("double_invalidated")
-        else "MET" if not issues else "MISSED"
-    )
+    if target_hit and invalidation_held:
+        fixed["scenario_a_hit"] = True
+        fixed["call_hit"] = True
+        fixed["verdict"] = "HIT"
+        fixed["status"] = "SCENARIO A TARGET HIT"
+    else:
+        fixed["call_hit"] = not issues
+        fixed["verdict"] = (
+            "INVALIDATED" if not invalidation_held or outcome.get("double_invalidated")
+            else "MET" if not issues else "MISSED"
+        )
     if projected_close not in (None, 0):
         fixed["close_error_usd"] = round(actual_close - projected_close, 2)
         fixed["close_error_pct"] = round(
@@ -319,8 +332,7 @@ def _metric_rows(day_rows: list[dict], horizon_rows: dict[str, list[dict]],
             )
             misses = len(scored) - wins
             invalidated = sum(
-                _dict(row.get("outcome")).get("verdict") == "INVALIDATED"
-                or not _dict(row.get("outcome")).get("invalidation_held", True)
+                bool(_dict(row.get("outcome")).get("invalidation_a_breached"))
                 for row in scored
             )
             price_errors = []
@@ -428,7 +440,7 @@ def _repair_rows(store, day_rows: list[dict],
                 counts["horizon_plans"] += 1
                 if apply:
                     store.update_qf_horizon_plan(
-                        row["id"], str(row.get("status") or "CLOSED"), now_ms,
+                        row["id"], str(corrected.get("status") or row.get("status") or "CLOSED"), now_ms,
                         corrected, score=(
                             row.get("scored_ms") is None
                             and bool(corrected.get("graded"))),

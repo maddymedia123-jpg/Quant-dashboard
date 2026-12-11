@@ -416,6 +416,34 @@ def test_quant_forecast_horizon_switch_keeps_the_top_level_screen(app):
         assert not at.exception, [e.value for e in at.exception]
         assert at.radio(key="screen").value == "qf"
         assert at.button_group(key="qf_horizon").value == horizon
+    assert any("No stored forecast is available" in item.value for item in at.info)
+
+
+def test_quant_forecast_page_is_read_only(app, monkeypatch):
+    from core import qf_horizons, qf_selfaudit
+
+    def reject_write(*_args, **_kwargs):
+        pytest.fail("the QF dashboard must not generate or mutate plans")
+
+    for method in (
+        "put_qf_week", "put_qf_plan", "set_qf_payload", "close_qf_plan",
+        "put_qf_horizon_forecast", "put_qf_horizon_plan",
+        "update_qf_horizon_plan", "put_qf_selfaudit",
+        "put_qf_calibration_state", "put_qf_daily_decision",
+        "score_qf_daily_decision", "score_qf_horizon_forecast",
+        "score_qf_plan",
+    ):
+        monkeypatch.setattr(Store, method, reject_write)
+    monkeypatch.setattr(
+        qf_horizons, "build_horizon_bundle", reject_write)
+    monkeypatch.setattr(
+        qf_selfaudit, "persist_and_grade", reject_write)
+    monkeypatch.setattr(
+        qf_selfaudit, "ensure_horizon_plan", reject_write)
+
+    at = visit(app, "qf")
+
+    assert not at.exception, [e.value for e in at.exception]
 
 
 def test_clearing_the_strip_keeps_the_open_screen():

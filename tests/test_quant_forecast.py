@@ -77,6 +77,9 @@ def test_a_plan_is_complete_and_its_numbers_hang_together():
     df = hourly(800, DAY0 - 800 * H, loud_hour=14)
     p = _plan(df, DAY0)
     assert p["available"] and p["day_ms"] == DAY0 and len(p["hours"]) == 24
+    assert p["directional_regime"] in {"BULLISH", "BEARISH", "RANGE"}
+    assert p["exact_target_price"] > 0
+    assert len(p["projected_candles"]) == 24
     assert p["projected_low"]["price"] < p["origin"] < p["projected_high"]["price"]
     for h in p["hours"]:
         assert h["band_low"] <= h["median"] <= h["band_high"]
@@ -467,7 +470,7 @@ def test_the_chart_and_panels_build_from_a_plan():
     tl = panels.qf_timeline_html(p, DAY0 + 5 * H, df)
     assert "ti-tl-done" in tl and "ti-tl-active" in tl and "ti-tl-pending" in tl and "🔥 Active Focus" in tl
     assert "<em>Why:</em>" not in tl and "ordinary stretch" not in tl and "GARCH" not in tl and "bps" not in tl
-    assert "Confluence direction" in tl and "Projected high" in tl and "Projected low" in tl
+    assert "Confluence direction" in tl and "Projected path" in tl
     assert "Invalidation" in tl and "Price is expected" in tl
     box = panels.qf_directive_html(p)
     assert "Intraday trade directive" in box and "Stop loss (whole-day invalidation)" in box and "TP3" in box
@@ -504,8 +507,10 @@ def test_the_wire_plan_carries_no_math_and_the_bot_message_matches_it():
     assert ("Expected range $79,600–$80,800 until 05:00 PKT, low near 08:00 PKT, "
             "high near 19:00 PKT. Plan is off below $79,000.") in lines
     assert lines[-1].startswith("Trade: LONG · entry ") and " · targets " in lines[-1] and "TP" not in lines[-1]
-    for gone in ("Regime:", "Whole-day invalidation", "Low $79,600 at", "→", "Chop ", "Trap Agent", " | "):
+    for gone in ("Regime:", "Whole-day invalidation", "Low $79,600 at", "Chop ", "Trap Agent", " | "):
         assert gone not in msg, gone
+    path_lines = [line for line in lines if "Price projected" in line]
+    assert path_lines and len(path_lines) == len(set(path_lines))
     assert qa.regime_line(p, "Trap Agent: Clear") == "BULLISH EXPANSION | 60% Confidence | Trap Agent: Clear", "the panel's line stands"
     # the low and high at the same hour: no times (5 Nov: 'Low at 13:00 → High at 13:00')
     same = {**p, "projected_low": {"price": 79_600.0, "t_ms": DAY0 + 3 * H}, "projected_high": {"price": 80_800.0, "t_ms": DAY0 + 3 * H + 20 * 60_000}}

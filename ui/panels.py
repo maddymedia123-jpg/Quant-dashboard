@@ -2861,6 +2861,15 @@ def qf_horizon_audit_html(audit: dict) -> str:
         return "<p class='muted'>Audit Team post-mortems</p><ul>" + "".join(entries) + "</ul>"
 
     if not windows:
+        historical_post_mortems = int(
+            audit.get("historical_post_mortems") or
+            len(logbook)
+        )
+        progress_text = (
+            f"Active window in progress ({historical_post_mortems} historical post-mortems loaded)"
+            if historical_post_mortems or audit.get("history_loaded") else
+            "No closed horizon window has been graded yet."
+        )
         body = ("<div class='ti-grid3'>"
                 + _kv("Graded windows", "0")
                 + _kv("Direction hits", "0/0")
@@ -2873,7 +2882,7 @@ def qf_horizon_audit_html(audit: dict) -> str:
                 + _kv("HTF clamp weight", diagnostic(clamp_weight))
                 + _kv("Effective sigma μ", diagnostic(effective_sigma))
                 + _kv("Drift bias adjustment", f"{drift:+.3f}")
-                + "</div><p class='muted'>No closed horizon window has been graded yet.</p>")
+                + f"</div><p class='muted'>{html.escape(progress_text)}</p>")
         body += audit_history()
         return card_html("Horizon Self-Audit & Mistake Review", body)
     direction = int(audit.get("direction_hit") or 0)
@@ -2903,7 +2912,8 @@ def qf_horizon_audit_html(audit: dict) -> str:
             + _kv("Volatility tier hits", f"{tier}/{windows}")
             + "</div>")
     verdict = str(audit.get("latest_verdict") or "").upper()
-    badge = ("<span class='ti-chip up'>✓ MET</span>" if verdict == "MET" else
+    badge = ("<span class='ti-chip up'>✓ HIT</span>" if verdict == "HIT" else
+             "<span class='ti-chip up'>✓ MET</span>" if verdict == "MET" else
              "<span class='ti-chip down' style='opacity:.58'>✗ MISSED</span>"
              if verdict == "MISSED" else "")
     body += (f"<p>{badge} <strong>Latest root cause:</strong> "
@@ -3511,7 +3521,7 @@ def qf_schedule_html(plan: dict, now_ms: int) -> str:
 def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None = None) -> str:
     """Concise step-by-step timeline for the daily Quant Forecast plan."""
     from core.qf_tree import timeline_tree
-    from core.qf_alerts import _clock, at_label
+    from core.qf_alerts import _clock
     money = lambda x: fmt_num(x, 0, "$")  # noqa: E731
     nodes = timeline_tree(plan, now_ms, h1)
     if not nodes:
@@ -3532,9 +3542,7 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
         (_, ks), (_, ke) = _clock(n["start_ms"]), _clock(n["end_ms"])
         regime = str(plan.get("regime") or "neutral").upper()
         direction = "RANGE" if regime == "NEUTRAL" else regime
-        high, low = plan.get("projected_high") or {}, plan.get("projected_low") or {}
-        high_time = at_label(int(high["t_ms"])) if high.get("t_ms") else "—"
-        low_time = at_label(int(low["t_ms"])) if low.get("t_ms") else "—"
+        path_text = n.get("path_text") or "Projected path details are unavailable for this window."
         invalidation = plan.get("invalidation") or {}
         invalid_text = " / ".join(f"{side} {money(value)}" for side, value in invalidation.items()) or "—"
         reason = {
@@ -3546,8 +3554,7 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
                  f"<p class='ti-tl-head'>{n['emoji']} <strong>{ks}–{ke} PKT</strong></p>"
                  f"<p class='ti-tl-status'>{html.escape(n['status'])}</p>"
                  f"<p><strong>Confluence direction:</strong> {html.escape(direction)}</p>"
-                 f"<p><strong>Projected high:</strong> {money(high.get('price'))} at {high_time} · "
-                 f"<strong>Projected low:</strong> {money(low.get('price'))} at {low_time}</p>"
+                 f"<p><strong>Projected path:</strong> {html.escape(path_text)}</p>"
                  f"<p><strong>Invalidation:</strong> {html.escape(invalid_text)}</p>"
                  f"<p class='muted'>{html.escape(reason)}</p></div>")
     return card_html("Timeline", body)

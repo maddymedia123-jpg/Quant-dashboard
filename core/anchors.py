@@ -174,3 +174,16 @@ def anchor_step(store, key: str, a: CategoryAnalysis, m: MarketSnapshot, classif
             store.add_call(now_ms, key, cur.direction, cur.confidence, cur.price, cur.sigma_pct, horizon)
         return AnchoredVerdict(key, cur, cur, now_ms, fired, True)
     return AnchoredVerdict(key, prev, cur, int(prev_row["since_ms"]), [], False)
+
+
+def read_verdict(store, key: str, a: CategoryAnalysis, m: MarketSnapshot,
+                 classification: str | None, now_ms: int) -> AnchoredVerdict:
+    """Render the persisted anchor against the latest analysis without writing a new anchor."""
+    current = build_context(a, m, classification, now_ms)
+    previous_row = store.get_anchor(key)
+    if previous_row is None:
+        return AnchoredVerdict(key, current, current, int(now_ms), [], False)
+    previous = AnchorContext(**previous_row["payload"])
+    triggers = evaluate_triggers(previous, current, horizon_ms_for(key))
+    return AnchoredVerdict(
+        key, previous, current, int(previous_row["since_ms"]), triggers, bool(triggers))

@@ -8,6 +8,8 @@ and must not mutate or replace its candle math.
 from __future__ import annotations
 
 import math
+import logging
+from copy import copy
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,6 +30,8 @@ SUB_STEPS = 6
 SEED = 42
 BAND_LOW, BAND_HIGH = 16.0, 84.0
 STUDENT_DF = 4.5
+SPOT_OUTLIER_LIMIT = 0.15
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -162,6 +166,58 @@ def _frame(m, horizon: str) -> pd.DataFrame | None:
     return df.copy()
 
 
+def sanitize_spot_tick(m, now_ms: int):
+    """Replace a spot tick more than 15% from the latest closed hourly close."""
+    spot = getattr(m, "spot", None)
+    frames = getattr(spot, "frames", None) or {}
+    hourly = frames.get("1h")
+    if (hourly is None or hourly.empty
+            or not {"timestamp", "close"}.issubset(hourly.columns)):
+        return m
+    closed = hourly[
+        hourly["timestamp"].astype("int64") + HOUR_MS <= int(now_ms)
+    ].sort_values("timestamp")
+    if closed.empty:
+        return m
+    try:
+        reference = float(closed["close"].iloc[-1])
+    except (TypeError, ValueError, OverflowError):
+        return m
+    if not math.isfinite(reference) or reference <= 0:
+        log.warning(
+            "Cannot validate spot tick against invalid latest closed 1h close %r",
+            reference,
+        )
+        return m
+    raw_tick = getattr(spot, "last", None)
+    if raw_tick is None:
+        return m
+    try:
+        tick = float(raw_tick)
+    except (TypeError, ValueError, OverflowError):
+        tick = math.nan
+    if math.isfinite(tick) and tick > 0 and reference > 0:
+        deviation = abs(tick - reference) / reference
+        if deviation <= SPOT_OUTLIER_LIMIT:
+            return m
+    else:
+        deviation = math.inf
+    log.warning(
+        "Ignoring outlier spot tick %.2f (%.2f%% from latest closed 1h close %.2f)",
+        tick, deviation * 100, reference,
+    )
+    if hasattr(spot, "model_copy"):
+        safe_spot = spot.model_copy(update={"last": reference})
+    else:
+        safe_spot = copy(spot)
+        safe_spot.last = reference
+    if hasattr(m, "model_copy"):
+        return m.model_copy(update={"spot": safe_spot})
+    safe_market = copy(m)
+    safe_market.spot = safe_spot
+    return safe_market
+
+
 def current_horizon_atr(m, horizon: str) -> float | None:
     """Return the latest ATR in the horizon's base-candle units."""
     df = _frame(m, horizon)
@@ -179,55 +235,7 @@ def current_horizon_atr(m, horizon: str) -> float | None:
 def spot_drift_reanchor_reason(payload: dict, horizon: str, version: int,
                                created_ms: int, now_ms: int, spot: float,
                                current_atr: float | None) -> str | None:
-    """Identify a materially stale weekly or monthly step projection."""
-    if horizon not in ("1w", "1M"):
-        return None
-    window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
-    if not window_open_ms <= int(now_ms) < window_close_ms:
-        return None
-
-    interval_ms = 4 * HOUR_MS if horizon == "1w" else DAY_MS
-    continuation = payload.get("continuation")
-    if isinstance(continuation, Mapping):
-        reanchored_at_ms = continuation.get("reanchored_at_ms")
-        if (reanchored_at_ms is not None
-                and int(now_ms) // interval_ms == int(reanchored_at_ms) // interval_ms):
-            return None
-
-    steps = payload.get("step_breakdown") or []
-    candles = payload.get("projected_candles") or []
-    if not steps and not candles:
-        return None
-    step_anchor_ms = window_open_ms
-    if isinstance(continuation, Mapping):
-        step_anchor_ms = int(continuation.get("reanchored_at_ms") or window_open_ms)
-    elif payload.get("continuation") and payload.get("created_ms") is not None:
-        step_anchor_ms = int(payload["created_ms"])
-    step_ms = HORIZONS[horizon].projected_candle_ms
-    index = min(max((int(now_ms) - step_anchor_ms) // step_ms, 0),
-                max(len(steps), len(candles)) - 1)
-
-    step = steps[index] if index < len(steps) else {}
-    candle = candles[index] if index < len(candles) else {}
-    high_value = step.get("high")
-    low_value = step.get("low")
-    try:
-        projected_high = float(candle.get("high") if high_value is None else high_value)
-        projected_low = float(candle.get("low") if low_value is None else low_value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not (math.isfinite(projected_high) and math.isfinite(projected_low)
-            and projected_high >= projected_low and math.isfinite(float(spot))):
-        return None
-
-    if (int(version) == 0 and int(now_ms) - int(created_ms) > DAY_MS
-            and float(spot) > projected_high):
-        return "version 0 is over 24h old and spot is above the current projected step"
-    if current_atr is None or not math.isfinite(float(current_atr)) or current_atr <= 0:
-        return None
-    drift = max(projected_low - float(spot), float(spot) - projected_high, 0.0)
-    if drift > 1.5 * float(current_atr):
-        return "spot drifted more than 1.5 ATR outside the current projected step"
+    """Weekly and monthly anchors are immutable; spot drift never replaces their baseline."""
     return None
 
 
@@ -2291,6 +2299,10 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     """Build one horizon with the same Monte Carlo engine and top-down context."""
     if horizon not in HORIZONS:
         raise KeyError(f"unknown horizon {horizon}")
+    m = sanitize_spot_tick(m, now_ms)
+    if continuation and horizon in ("1w", "1M"):
+        return {"available": False, "horizon": horizon,
+                "reason": "weekly and monthly anchors cannot be continued mid-window"}
     if horizon == "1h" and not (higher_tf_context or {}).get("4h", {}).get("available"):
         context = dict(higher_tf_context or {})
         context["4h"] = build_horizon(

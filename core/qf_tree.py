@@ -16,6 +16,7 @@ A neutral or locked day has no directive: stand aside."""
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -53,6 +54,58 @@ def _actual(h1: pd.DataFrame | None, start_ms: int, end_ms: int) -> tuple[float,
     if rows.empty:
         return None
     return float(rows["low"].min()), float(rows["high"].max())
+
+
+def _projected_path(plan: dict, start_ms: int, end_ms: int) -> dict | None:
+    candles = plan.get("projected_candles") or qf.projected_candles(plan)
+    window = [
+        candle for candle in candles
+        if int(candle.get("t_ms") or 0) > int(start_ms)
+        and int(candle.get("t_ms") or 0) <= int(end_ms)
+    ]
+    if not window:
+        return None
+    start_price, end_price = float(window[0]["open"]), float(window[-1]["close"])
+    if start_price <= 0:
+        return None
+    move = (end_price - start_price) / start_price
+    direction = (
+        "BEARISH" if move <= -0.0025 else
+        "BULLISH" if move >= 0.0025 else
+        "RANGE"
+    )
+    high_candle = max(window, key=lambda candle: float(candle["high"]))
+    low_candle = min(window, key=lambda candle: float(candle["low"]))
+
+    def pkt_hour(candle: dict) -> str:
+        candle_open_ms = int(candle["t_ms"]) - HOUR_MS
+        return datetime.fromtimestamp(
+            (candle_open_ms + 5 * HOUR_MS) / 1000, timezone.utc
+        ).strftime("%H:%M")
+
+    high = {"price": round(float(high_candle["high"]), 2),
+            "t_ms": int(high_candle["t_ms"]) - HOUR_MS}
+    low = {"price": round(float(low_candle["low"]), 2),
+           "t_ms": int(low_candle["t_ms"]) - HOUR_MS}
+    if direction == "RANGE":
+        path_text = (
+            f"Price projected to consolidate between ${low['price']:,.2f} and "
+            f"${high['price']:,.2f} (${start_price:,.2f} → ${end_price:,.2f})"
+        )
+    else:
+        path_text = (
+            f"Price projected to move from ${start_price:,.2f} to ${end_price:,.2f} "
+            f"(window high ${high['price']:,.2f} at {pkt_hour(high_candle)} PKT, "
+            f"low ${low['price']:,.2f} at {pkt_hour(low_candle)} PKT)"
+        )
+    return {
+        "start_price": round(start_price, 2),
+        "end_price": round(end_price, 2),
+        "window_high": high,
+        "window_low": low,
+        "window_direction": direction,
+        "path_text": path_text,
+    }
 
 
 def _runs(hours: list[dict]) -> list[tuple[int, int, str]]:
@@ -148,6 +201,7 @@ def timeline_tree(plan: dict, now_ms: int, h1: pd.DataFrame | None = None) -> li
         node = {"start_ms": int(start), "end_ms": int(end), "phase": phase, "state": state, "emoji": STATE_EMOJI[state],
                 "status": STATUS_WORD[state], "bps": bps, "tempo": tempo, "low": round(lo, 2), "high": round(hi, 2),
                 "levels": inside[:4], "summary": summary, "why": "; ".join(why) + "."}
+        node.update(_projected_path(plan, start, end) or {})
         if actual:
             node["actual_low"], node["actual_high"] = round(actual[0], 2), round(actual[1], 2)
         out.append(node)

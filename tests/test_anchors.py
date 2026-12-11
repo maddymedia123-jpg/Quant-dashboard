@@ -1,7 +1,10 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 
-from core.anchors import AnchorContext, anchor_step, evaluate_triggers, horizon_ms_for, macro_within
+from core.anchors import (
+    AnchorContext, anchor_step, evaluate_triggers, horizon_ms_for, macro_within,
+    read_verdict,
+)
 from core.config import CATEGORIES
 from core.data.offline import fixture_market
 from core.data.types import FuturesSnapshot
@@ -75,6 +78,25 @@ def test_anchor_step_initial_then_hold_then_reanchor():
     assert len(s.anchor_log()) == 2 and s.last_signal("live")["ts_ms"] == 3_000
     same_dir = a2.direction.direction == a.direction.direction
     assert len(s.calls()) == (1 if same_dir else 2), "a re-anchor that keeps the direction is not a new call"
+
+
+def test_read_verdict_never_persists_or_reanchors():
+    market = fixture_market()
+    analysis = analyze_category(CATEGORIES["live"], market.spot.frames, market.futures)
+    store = Store(":memory:")
+    current = read_verdict(store, "live", analysis, market, None, now_ms=1_000).live
+    store.set_anchor("live", asdict(current), 1_000)
+    before = store.get_anchor("live")
+
+    verdict = read_verdict(store, "live", analysis, market, None, now_ms=2_000)
+
+    assert not verdict.changed
+    assert verdict.since_ms == 1_000
+    assert store.get_anchor("live") == before
+    assert store.anchor_log() == []
+    assert store.calls() == []
+    assert store.last_signal("live") is None
+    store.close()
 
 
 def test_ledger_instantiates_context_from_legacy_anchor_payload(monkeypatch):

@@ -10,6 +10,10 @@ from core import alerts
 
 @pytest.fixture(autouse=True)
 def _no_real_alerts(monkeypatch):
+    for key in ("TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN",
+                "PAPU_TURSO_DATABASE_URL", "PAPU_TURSO_AUTH_TOKEN"):
+        monkeypatch.setenv(key, "")
+
     original = alerts.Dispatcher._post
     blocked: list[str] = []
 

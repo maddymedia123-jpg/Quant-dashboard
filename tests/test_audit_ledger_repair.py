@@ -21,10 +21,16 @@ def test_reconcile_outcome_corrects_direction_invalidation_target_and_error():
 
     assert fixed["direction_hit"] is False
     assert fixed["invalidation_held"] is False
+    assert fixed["invalidation_a_breached"] is False
     assert fixed["target_hit"] is True
     assert fixed["avg_price_error_usd"] == -11.0
     assert fixed["avg_price_error_pct"] == round(-11 / 108 * 100, 4)
     assert fixed["verdict"] == "INVALIDATED"
+    metrics = _metric_rows([], {"1w": [{
+        "window_open_ms": 1_700_000_000_000, "scored_ms": 1_700_000_100_000,
+        "status": "GRADED", "outcome": fixed,
+    }]}, 1_700_000_200_000)
+    assert metrics["1w"]["all-time"]["invalidation_pct"] == 0.0
 
 
 def test_repair_is_idempotent_and_persists_horizon_selfaudit():
@@ -106,6 +112,10 @@ def test_repair_rescores_already_scored_target_hit_as_a_win():
     assert counts["horizon_rows_evaluated"] == 1
     assert counts["horizon_plans"] == 1
     assert repaired["outcome"]["target_hit"] is True
+    assert repaired["outcome"]["verdict"] == "HIT"
+    assert repaired["outcome"]["call_hit"] is True
+    assert repaired["outcome"]["scenario_a_hit"] is True
+    assert repaired["outcome"]["status"] == "SCENARIO A TARGET HIT"
     assert repaired["outcome"]["direction_hit"] is True
     assert repaired["target_hit_ms"] == closed - 1_000
     assert metrics["1w"]["all-time"]["wins"] == 1

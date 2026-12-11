@@ -1,4 +1,4 @@
-"""The 24/7 worker: what a page load does, every minute, whether or not anybody has the dashboard open.
+"""The 24/7 background worker: market monitoring that runs independently of dashboard page views.
 
 Each pass fetches the market, builds the four desks, and runs core.pipeline - anchoring, scoring, trap
 settlement, plan / cascade / TRAP alerts, the Market Pulse and every pinned trade's alerts. Its only model
@@ -6,11 +6,10 @@ calls are the scheduled agent runs (core.scheduled_runs, election-day fix 6): th
 war room after a High-impact USD print settles and after a day-plan invalidation, a handful a day at most,
 with the key the environment gives it (GEMINI_API_KEY). Every other report is run by a person.
 
-It shares the store with the dashboard (Turso, via TURSO_DATABASE_URL and TURSO_AUTH_TOKEN), and both may
-send: each alert is claimed by one statement on the database, so whichever claims it first sends it. The
-worker talks to Turso directly, with no local replica (Store(direct=True)): Turso meters every page a replica
-pulls back, and that meter blocked the account on 23 Nov; the worker's ~100 statements a pass are metered as
-rows read instead, a few thousand a pass against 500 M a month.
+It shares the store with the read-only dashboard (Turso, via TURSO_DATABASE_URL and TURSO_AUTH_TOKEN).
+The worker talks to Turso directly, with no local replica (Store(direct=True)): Turso meters every page a
+replica pulls back, and that meter blocked the account on 23 Nov; the worker's ~100 statements a pass are
+metered as rows read instead, a few thousand a pass against 500 M a month.
 
 Settings come from the environment (on the server, /opt/quant/.env through systemd): TURSO_*,
 DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID.
@@ -55,9 +54,11 @@ def open_store() -> Store:
 
 
 def one_pass(store: Store, now_ms: int | None = None, market=None) -> pipeline.PassResult:
-    """One pass: the same steps, in the same order, as a page load."""
+    """Run one complete worker pass."""
     m = market if market is not None else asyncio.run(fetch_all())
     now = now_ms if now_ms is not None else int(time.time() * 1000)
+    from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now)
     if not m.spot.available:
         r = pipeline.PassResult()
         r.problems.append(f"no price from {m.spot.source}: {m.spot.error}")

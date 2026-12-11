@@ -106,6 +106,22 @@ def _daily_plan() -> dict:
     }
 
 
+def test_spot_tick_more_than_fifteen_percent_from_closed_hour_is_rejected(caplog):
+    market = _market()
+    hourly = market.spot.frames["1h"]
+    reference = float(hourly.iloc[-1]["close"])
+    now = int(hourly.iloc[-1]["timestamp"]) + HOUR + 1
+    market.spot.last = reference * 1.16
+
+    with caplog.at_level("WARNING", logger="core.qf_horizons"):
+        safe_market = qf_horizons.sanitize_spot_tick(market, now)
+
+    assert safe_market is not market
+    assert safe_market.spot.last == reference
+    assert market.spot.last == reference * 1.16
+    assert "Ignoring outlier spot tick" in caplog.text
+
+
 def test_all_horizon_specs_and_paths():
     m = _market()
     for horizon in ("1h", "4h", "1w", "1M"):
@@ -396,7 +412,7 @@ def test_daily_timeline_uses_pkt_only():
     ]
     rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR)
     assert " PKT" in rendered and "UTC (" not in rendered and " UTC" not in rendered
-    assert "Projected high" in rendered and "Projected low" in rendered
+    assert "Projected path" in rendered and "Price projected" in rendered
     horizon_sim = qf_horizons.build_horizon("4h", _market(), plan["created_ms"])
     rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR,
                                        horizon_sim=horizon_sim)
@@ -404,6 +420,88 @@ def test_daily_timeline_uses_pkt_only():
         "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation"))
     assert "Correlated:" in rendered
     assert "UTC" not in rendered
+
+
+def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
+    from core import qf_tree
+
+    start = 1_700_100_000_000 // HOUR * HOUR
+    candles = []
+    hours = []
+    previous = 100.0
+    for index in range(24):
+        if index < 8:
+            close = 100.0 + 0.3 * (index + 1) / 8
+            phase = "normal"
+            high, low = close + 0.1, previous - 0.1
+            if index == 2:
+                high = 110.0
+            if index == 5:
+                low = 90.0
+        elif index < 16:
+            close = 100.3
+            phase = "chop"
+            high, low = 100.5, 100.1
+            if index == 10:
+                high = 103.0
+            if index == 12:
+                low = 98.5
+        else:
+            close = 100.3 - 0.3 * (index - 15) / 8
+            phase = "expansion"
+            high, low = close + 0.1, previous - 0.1
+            if index == 20:
+                high = 102.0
+            if index == 22:
+                low = 99.0
+        timestamp = start + (index + 1) * HOUR
+        candle = {
+            "t_ms": timestamp, "open": previous, "high": high, "low": low,
+            "close": close, "phase": phase,
+        }
+        candles.append(candle)
+        hours.append({
+            "t_ms": timestamp, "phase": phase, "sigma_pct": 0.1,
+            "sigma_full_pct": 0.1, "median": close, "mult": 1.0,
+        })
+        previous = close
+
+    plan = {
+        "created_ms": start, "end_ms": start + 24 * HOUR, "origin": 100.0,
+        "regime": "bullish", "hours": hours, "projected_candles": candles,
+        "projected_high": {"price": 110.0, "t_ms": start + 3 * HOUR},
+        "projected_low": {"price": 90.0, "t_ms": start + 6 * HOUR},
+        "levels": [], "parts": {},
+    }
+    nodes = qf_tree.timeline_tree(plan, start)
+
+    assert [node["window_direction"] for node in nodes] == [
+        "BULLISH", "RANGE", "BEARISH",
+    ]
+    assert [node["window_high"]["price"] for node in nodes] == [110.0, 103.0, 102.0]
+    assert [node["window_low"]["price"] for node in nodes] == [90.0, 98.5, 99.0]
+    assert "Price projected to move from" in nodes[0]["path_text"]
+    assert "window high $110.00" in nodes[0]["path_text"]
+    assert "Price projected to consolidate between $98.50 and $103.00" in nodes[1]["path_text"]
+    assert "$110.00" not in nodes[1]["path_text"]
+    assert "window high $102.00" in nodes[2]["path_text"]
+    assert len({node["path_text"] for node in nodes}) == 3
+    rendered = panels.qf_timeline_html(plan, start)
+    assert "Projected path" in rendered
+    assert "Projected high:</strong> $110" not in rendered
+
+
+def test_horizon_audit_shows_loaded_postmortems_during_an_active_window():
+    rendered = panels.qf_horizon_audit_html({
+        "windows": 0, "historical_post_mortems": 2,
+        "logbook": [
+            {"outcome": {"root_cause": "first historical result"}},
+            {"outcome": {"root_cause": "second historical result"}},
+        ],
+    })
+
+    assert "Active window in progress (2 historical post-mortems loaded)" in rendered
+    assert "No closed horizon window has been graded yet" not in rendered
 
 
 def test_exact_projected_candle_resolution_and_ohlc():
@@ -736,7 +834,7 @@ def test_daily_session_windows_refresh_from_live_trajectory_with_bounded_targets
     assert live["live_origin"] == 100.0
 
 
-def test_anchor_recalibration_once_creates_new_locked_versions(monkeypatch):
+def test_anchor_recalibration_is_disabled_for_locked_windows(monkeypatch):
     from core import qf_selfaudit
     from core.store import Store
 
@@ -762,13 +860,8 @@ def test_anchor_recalibration_once_creates_new_locked_versions(monkeypatch):
         qf_horizons, "build_horizon_bundle",
         lambda *_args, **_kwargs: fresh_bundle)
 
-    recalibrated = qf_selfaudit.recalibrate_horizon_anchors_once(
-        store, market, now)
-    again = qf_selfaudit.recalibrate_horizon_anchors_once(store, market, now)
-
-    assert recalibrated["recalibrated"] == ()
-    assert recalibrated["blocked"] == ("1w", "1d")
-    assert again["recalibrated"] == ()
+    with pytest.raises(RuntimeError, match="immutable"):
+        qf_selfaudit.recalibrate_horizon_anchors_once(store, market, now)
     for horizon in ("1w", "1d"):
         start, end = qf_horizons.window_bounds(horizon, now)
         row = store.qf_horizon_plan(horizon, start)
@@ -1695,7 +1788,7 @@ def test_legacy_daily_horizon_anchor_is_not_rewritten_mid_window():
     store.close()
 
 
-def test_superseded_weekly_plan_gets_active_reanchored_continuation(monkeypatch):
+def test_superseded_weekly_plan_is_not_reanchored_mid_window(monkeypatch):
     from core import qf_selfaudit
     from core.store import Store
 
@@ -1704,92 +1797,76 @@ def test_superseded_weekly_plan_gets_active_reanchored_continuation(monkeypatch)
     opened, closed = qf_horizons.window_bounds("1w", now)
     market.spot.last = 125_000.0
     for horizon in ("1w", "1M"):
-        _, horizon_close = qf_horizons.window_bounds(horizon, now)
         rebuilt = qf_horizons.build_horizon(
             horizon, market, now, continuation=True)
-        assert rebuilt["origin"] == market.spot.last
-        assert all(candle["timestamp_ms"] >= now
-                   and candle["end_ms"] <= horizon_close
-                   for candle in rebuilt["projected_candles"])
+        assert rebuilt["available"] is False
+        assert "cannot be continued" in rebuilt["reason"]
     store = Store(":memory:")
-    store.put_qf_horizon_plan(
+    plan_id = store.put_qf_horizon_plan(
         "1w", opened, closed, opened, 0,
-        {"available": True, "origin": 100.0}, status="SUPERSEDED")
-    generated = {
-        "available": True,
-        "horizon": "1w",
-        "origin": 125_000.0,
-        "initial_audit_baseline": {"origin": 100_000.0},
-        "projected_high": {"price": 130_000.0},
-        "projected_low": {"price": 120_000.0},
-    }
-
-    def build_bundle(*args, **kwargs):
-        assert kwargs["continuation_horizons"] == {"1w"}
-        return {"1w": generated}
-
-    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", build_bundle)
+        {"available": True, "origin": 100.0, "directional_regime": "bullish",
+         "exact_target_price": 110.0, "invalidation": {"below": 90.0}},
+        status="SUPERSEDED")
+    monkeypatch.setattr(
+        qf_horizons, "build_horizon_bundle",
+        lambda *_args, **_kwargs: pytest.fail("an existing anchor must not be rebuilt"))
     row = qf_selfaudit.ensure_horizon_plan(
         store, market, "1w", now,
         prebuilt_payload={"available": False})
 
-    assert row["version"] == 1
-    assert row["status"] == "SCENARIO A ACTIVE"
-    assert row["payload"]["origin"] == market.spot.last
-    assert row["payload"]["continuation"] == {
-        "reanchored_at_ms": now, "source_version": 0}
+    assert row["id"] == plan_id
+    assert row["version"] == 0
+    assert row["status"] == "SUPERSEDED"
+    assert row["payload"]["origin"] == 100.0
+    assert row["payload"]["exact_target_price"] == 110.0
     assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
     store.close()
 
 
-def test_active_weekly_plan_reanchors_once_per_four_hour_candle_on_spot_drift(monkeypatch):
+@pytest.mark.parametrize("horizon", ["1w", "1M"])
+def test_long_horizon_plan_stays_anchored_when_spot_drifts(monkeypatch, horizon):
     from types import SimpleNamespace
 
     from core import qf_selfaudit
     from core.store import Store
 
-    horizon_open, horizon_close = qf_horizons.window_bounds("1w", 1_700_100_000_000)
+    horizon_open, horizon_close = qf_horizons.window_bounds(horizon, 1_700_100_000_000)
     now = horizon_open + 10 * HOUR
     spot = 120.0
     market = SimpleNamespace(spot=SimpleNamespace(last=spot, frames={}))
     store = Store(":memory:")
     store.put_qf_horizon_plan(
-        "1w", horizon_open, horizon_close, now - HOUR, 0,
+        horizon, horizon_open, horizon_close, horizon_open, 0,
         {
             "origin": 100.0,
-            "step_breakdown": [{"high": 100.0, "low": 90.0}],
+            "directional_regime": "bullish",
+            "exact_target_price": 105.0,
+            "invalidation": {"below": 90.0},
             "projected_high": {"price": 110.0},
             "projected_low": {"price": 90.0},
         },
         status="SCENARIO A ACTIVE",
     )
-    generated = {
-        "available": True, "horizon": "1w", "origin": spot,
-        "projected_high": {"price": 140.0}, "projected_low": {"price": 100.0},
-        "step_breakdown": [{"high": 130.0, "low": 110.0}],
-    }
     bundle_builds = []
 
-    def build_bundle(*args, **kwargs):
-        bundle_builds.append(kwargs)
-        assert kwargs["continuation_horizons"] == {"1w"}
-        return {"1w": generated}
+    monkeypatch.setattr(
+        qf_horizons, "build_horizon_bundle",
+        lambda *_args, **_kwargs: bundle_builds.append(True))
 
-    monkeypatch.setattr(qf_horizons, "current_horizon_atr", lambda *_: 10.0)
-    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", build_bundle)
+    first = qf_selfaudit.ensure_horizon_plan(store, market, horizon, now)
+    second = qf_selfaudit.ensure_horizon_plan(store, market, horizon, now + HOUR)
+    versions = store.qf_horizon_plans(horizon, limit=10)
 
-    first = qf_selfaudit.ensure_horizon_plan(store, market, "1w", now)
-    second = qf_selfaudit.ensure_horizon_plan(store, market, "1w", now + HOUR)
-    versions = store.qf_horizon_plans("1w", limit=10)
-    original = next(row for row in versions if row["version"] == 0)
-
-    assert first["version"] == second["version"] == 1
+    assert first["version"] == second["version"] == 0
     assert first["status"] == "SCENARIO A ACTIVE"
-    assert first["payload"]["origin"] == spot
-    assert first["payload"]["continuation"]["reanchored_at_ms"] == now
-    assert original["status"] == "SUPERSEDED"
-    assert original["scored_ms"] is None
-    assert len(bundle_builds) == 1
+    assert first["payload"]["origin"] == 100.0
+    assert first["payload"]["directional_regime"] == "bullish"
+    assert first["payload"]["exact_target_price"] == 105.0
+    assert first["payload"]["invalidation"] == {"below": 90.0}
+    assert first["payload"]["projected_high"] == {"price": 110.0}
+    assert first["payload"]["projected_low"] == {"price": 90.0}
+    assert len(bundle_builds) == 0
+    assert len(versions) == 1
     assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
     store.close()
 
@@ -2429,6 +2506,37 @@ def test_horizon_self_audit_grades_closed_window():
         assert isinstance(outcome[key], bool)
 
 
+def test_target_hit_with_held_invalidation_is_a_scenario_a_win():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    opened, closed = 10 * HOUR, 14 * HOUR
+    frame = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "open": [100.0, 101.0, 103.0, 104.0],
+        "high": [102.0, 104.0, 106.0, 105.0],
+        "low": [99.0, 100.0, 102.0, 103.0],
+        "close": [101.0, 103.0, 104.0, 104.0],
+    })
+    payload = {
+        "origin": 100.0, "directional_regime": "bullish",
+        "projected_high": {"price": 110.0}, "projected_low": {"price": 90.0},
+        "exact_target_price": 105.0, "projected_close": {"price": 104.0},
+        "invalidation": {"below": 95.0},
+    }
+
+    outcome = grade_horizon_forecast({
+        "horizon": "4h", "window_open_ms": opened,
+        "window_close_ms": closed, "payload": payload,
+    }, {"1h": frame})
+
+    assert outcome["target_hit"] is True
+    assert outcome["invalidation_held"] is True
+    assert outcome["verdict"] == "HIT"
+    assert outcome["call_hit"] is True
+    assert outcome["scenario_a_hit"] is True
+    assert outcome["status"] == "SCENARIO A TARGET HIT"
+
+
 def test_horizon_grade_starts_at_window_open_and_uses_daily_monthly_candles():
     from core.qf_selfaudit import grade_horizon_forecast
 
@@ -2637,7 +2745,7 @@ def test_daily_weekly_closed_forecasts_grade_exact_destination_and_update_kappa(
     assert weekly_outcome["exact_target_touch_ms"] is not None
     assert weekly_outcome["scenario_a_hit"]
     audit = rectify(None, "1w", weekly_payload, weekly_outcome, "CLOSED", weekly_close)
-    assert audit["root_cause"] == "exact_destination_miss"
+    assert audit["root_cause"] == "scenario_a_target_hit_invalidation_held"
     assert audit["tail_velocity_capture"]["exact_level_capture_ratio"] == pytest.approx(0.9)
     assert 0.85 <= audit["velocity_elasticity"] < 1.0
 
@@ -2841,7 +2949,7 @@ def test_audit_team_rectifies_factor_sigma_and_drift_after_miss(monkeypatch):
         "Increased Taker Delta weight 1.00x -> 1.10x, "
         "widened Sigma 1.00x -> 1.08x, shifted Drift Bias +0.00 -> +0.15, "
         f"updated velocity elasticity 1.000x -> {state['velocity_elasticity']:.3f}x")
-    assert audit["root_cause"] == "volatility_underestimate"
+    assert audit["root_cause"] == "scenario_a_target_hit_invalidation_held"
     assert audit["rectification_summary"] == expected
     assert state["rectification_summary"] == expected
     assert qf_selfaudit.get_calibrated_sigma_multiplier(
@@ -3012,7 +3120,7 @@ def test_repeated_closed_window_misses_keep_rails_and_locked_plans(monkeypatch):
     for audit in audits:
         outcome = audit["outcome"]
         assert required <= outcome.keys()
-        assert outcome["verdict"] in {"MET", "MISSED", "INVALIDATED"}
+        assert outcome["verdict"] in {"HIT", "MET", "MISSED", "INVALIDATED"}
         plan = store.qf_horizon_plan("4h", outcome["window_open_ms"])
         assert plan["payload"] == locked_payloads[outcome["window_open_ms"]]
     store.close()

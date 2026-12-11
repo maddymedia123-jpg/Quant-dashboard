@@ -52,6 +52,8 @@ def _volatility_range_log_ratio(payload: dict, outcome: dict) -> float | None:
 def _root_cause(payload: dict, outcome: dict, status: str) -> str:
     if "DOUBLE INVALIDATION" in status.upper() or outcome.get("double_invalidated"):
         return "double_invalidation_regime_shock"
+    if outcome.get("target_hit") and outcome.get("invalidation_held"):
+        return "scenario_a_target_hit_invalidation_held"
     exact_error = outcome.get("exact_level_error_pct")
     if exact_error is not None and abs(float(exact_error)) > 0.5:
         return "exact_destination_miss"

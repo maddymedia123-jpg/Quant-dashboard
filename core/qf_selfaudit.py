@@ -513,8 +513,12 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     projected_close = (float(close_level.get("price")) if isinstance(close_level, dict)
                        and close_level.get("price") is not None
                        else float(close_level) if close_level is not None else None)
-    inv = ((payload.get("weekly_invalidation") or payload.get("invalidation") or {})
-           if horizon == "1w" else payload.get("invalidation") or {})
+    invalidation_a = (
+        payload.get("invalidation_a")
+        or (payload.get("weekly_invalidation") if horizon == "1w" else None)
+        or payload.get("invalidation") or {}
+    )
+    inv = invalidation_a
     invalidation_held = not (
         inv.get("below") is not None and lo <= float(inv["below"])
         or inv.get("above") is not None and hi >= float(inv["above"])
@@ -634,7 +638,6 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
                       else any(target_was_touched(target) for target in a_targets))
     scenario_b_target = payload.get("scenario_b_target") or (
         payload.get("scenario_b_plan") or {}).get("target") or {}
-    invalidation_a = payload.get("invalidation_a") or payload.get("invalidation") or {}
     invalidation_b = payload.get("invalidation_b") or {}
     a_breach_mask = np.zeros(len(actual), dtype=bool)
     actual_closes = actual["close"].astype(float).to_numpy()
@@ -731,8 +734,21 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
                   if not issues else issues[0])
     lesson = (f"{horizon} forecast matched direction, levels, close, sequence and volatility."
               if not issues else f"{horizon} forecast: " + "; ".join(issues) + ".")
-    verdict = ("INVALIDATED" if double_invalidated or not invalidation_held
-               else "MET" if not issues else "MISSED")
+    target_hit = bool(target_hit_ms is not None or scenario_a_hit)
+    if target_hit and invalidation_held:
+        scenario_a_hit = True
+        call_hit = True
+        verdict = "HIT"
+        status = "SCENARIO A TARGET HIT"
+        root_cause = "Scenario A target was reached while hard invalidation held."
+        lesson = f"{horizon} target reached; hard invalidation held."
+    else:
+        call_hit = not issues
+        status = ("DOUBLE INVALIDATION — DRAWING BOARD" if double_invalidated else
+                  "SCENARIO B ACTIVE" if invalidation_a_breached else
+                  "CLOSED")
+        verdict = ("INVALIDATED" if double_invalidated or not invalidation_held
+                   else "MET" if not issues else "MISSED")
     outcome = {
         "horizon": horizon,
         "window_open_ms": window_open,
@@ -745,7 +761,9 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "realized_low": round(lo, 2),
         "realized_close": round(end, 2),
         "verdict": verdict,
+        "status": status,
         "root_cause": root_cause,
+        "call_hit": bool(call_hit),
         "direction_hit": bool(direction_hit),
         "predicted_direction": predicted_direction,
         "actual_direction": actual_direction,
@@ -780,7 +798,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "exact_level_error_pct": exact_level_error_pct,
         "avg_price_error_usd": avg_price_error_usd,
         "avg_price_error_pct": avg_price_error_pct,
-        "target_hit": bool(target_hit_ms is not None or scenario_a_hit),
+        "target_hit": target_hit,
         "graded": True,
         "projected_close": projected_close,
         "sequence_hit": sequence_hit,
@@ -911,7 +929,7 @@ def _historical_calibration(store, horizon: str) -> dict[str, Any]:
         if (window_open in seen_windows or not window_open
                 or outcome.get("graded") is False
                 or outcome.get("audit_valid") is False
-                or outcome.get("verdict") not in ("MET", "MISSED", "INVALIDATED")):
+                or outcome.get("verdict") not in ("HIT", "MET", "MISSED", "INVALIDATED")):
             continue
         actual_high = outcome.get("actual_high", outcome.get("high"))
         actual_low = outcome.get("actual_low", outcome.get("low"))
@@ -1118,7 +1136,13 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     """Latest closed-window summary and plain mistake review for one horizon."""
     rows = store.qf_horizon_plans(horizon=horizon, limit=50)
     scored = [row for row in rows if row.get("scored_ms") is not None and row.get("outcome")]
-    logbook = store.qf_selfaudits(horizon=horizon, limit=10)
+    history = store.qf_selfaudits(horizon=horizon, limit=1000)
+    logbook = history[:10]
+    historical_post_mortems = len(history)
+    calibration_state = (
+        store.qf_calibration_state(horizon)
+        if hasattr(store, "qf_calibration_state") else None)
+    history_loaded = bool(history or calibration_state)
     double_windows = {
         int(item.get("window_open_ms") or 0) for item in logbook
         if (item.get("outcome") or {}).get("double_invalidated")
@@ -1130,6 +1154,8 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
                 "scenario_a_hits": 0, "scenario_b_recoveries": 0,
                 "double_failures": double_failures,
+                "historical_post_mortems": historical_post_mortems,
+                "history_loaded": history_loaded,
                 "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook,
                 "calibration_multiplier": calibration["sigma_multiplier"],
                 "drift_bias_adjustment": calibration["drift_bias_adjustment"],
@@ -1138,6 +1164,7 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
                 "effective_sigma_mult": None}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
+    out["historical_post_mortems"] = historical_post_mortems
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
     out["scenario_a_hits"] = sum(
         1 for row in scored if (
@@ -1193,10 +1220,10 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
     low = accuracy("low_error_pct", "projected_low", "actual_low")
     close = accuracy("close_error_pct", "projected_close", "close")
     verdict = str(outcome.get("verdict") or "").upper()
-    if verdict not in ("MET", "MISSED", "INVALIDATED"):
+    if verdict not in ("HIT", "MET", "MISSED", "INVALIDATED"):
         verdict = ("MET" if outcome.get("high_hit") and outcome.get("low_hit")
                    and close is not None and close >= 99.5 else "MISSED")
-    met = verdict == "MET"
+    met = verdict in ("HIT", "MET")
     payload = row.get("payload") or {}
     return {
         "horizon": horizon,
@@ -1220,66 +1247,29 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
 def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
                         daily_plan: dict | None = None,
                         prebuilt_payload: dict | None = None) -> dict | None:
-    """Return the active plan for this window, continuing it when the latest version is superseded."""
+    """Return this window's immutable anchor, creating it only when no row exists."""
     from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
     previous = None
-    drift_reason = None
     if store is not None:
         previous = store.qf_horizon_plan(horizon, open_ms)
-        previous_status = str((previous or {}).get("status") or "").upper()
-        if previous is not None and previous_status != "SUPERSEDED":
-            if (horizon in ("1w", "1M")
-                    and previous_status in ("SCENARIO A ACTIVE", "ON-TRACK", "ACTIVE")
-                    and open_ms <= int(now_ms) < close_ms):
-                spot = getattr(getattr(m, "spot", None), "last", None)
-                try:
-                    spot = float(spot)
-                except (TypeError, ValueError, OverflowError):
-                    spot = None
-                if spot is not None and math.isfinite(spot) and spot > 0:
-                    drift_reason = qf_horizons.spot_drift_reanchor_reason(
-                        previous.get("payload") or {}, horizon,
-                        int(previous.get("version") or 0),
-                        int(previous.get("created_ms") or 0), int(now_ms), spot,
-                        qf_horizons.current_horizon_atr(m, horizon),
-                    )
-            if drift_reason is None:
-                return previous
-    continuation = previous is not None
-    if continuation and not open_ms <= int(now_ms) < close_ms:
+        if previous is not None:
+            return previous
+    if not open_ms <= int(now_ms) < close_ms:
         return previous
-    if continuation or prebuilt_payload is None:
+    if prebuilt_payload is None:
         existing_horizons = {}
-        if continuation:
-            for name in ("1M", "1w", "1d", "4h", "1h"):
-                if name == horizon:
-                    continue
-                other_open_ms, _ = qf_horizons.window_bounds(name, now_ms)
-                other = store.qf_horizon_plan(name, other_open_ms)
-                if (other is not None
-                        and str(other.get("status") or "").upper() != "SUPERSEDED"
-                        and (other.get("payload") or {}).get("available")):
-                    existing_horizons[name] = {
-                        **(other.get("payload") or {}),
-                        "plan_status": other.get("status") or "SCENARIO A ACTIVE",
-                    }
         prebuilt_payload = qf_horizons.build_horizon_bundle(
             m, now_ms, daily_plan=daily_plan, store=store,
             existing_horizons=existing_horizons,
-            continuation_horizons={horizon} if continuation else None,
         ).get(horizon)
     payload = prebuilt_payload or {}
     if not payload.get("available"):
         return None
     payload = qf_horizons.json_safe_copy(payload)
     payload["window_open_ms"], payload["window_close_ms"] = open_ms, close_ms
-    version = int(previous.get("version") or 0) + 1 if continuation else 0
-    if continuation:
-        payload["continuation"] = {
-            "reanchored_at_ms": int(now_ms),
-            "source_version": int(previous.get("version") or 0),
-        }
+    version = 0
     frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
     base_candle = qf_horizons.HORIZONS[horizon].base_candle
     if _horizon_plan_issue(payload, open_ms, frames, base_candle) is not None:
@@ -1293,8 +1283,6 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     active = store.qf_horizon_plan(horizon, open_ms)
     if active is None or str(active.get("status") or "").upper() == "SUPERSEDED":
         raise RuntimeError(f"Could not persist an active {horizon} horizon plan.")
-    if continuation:
-        store.supersede_qf_horizon_plan_versions(horizon, open_ms, version)
     return active
 
 
@@ -1444,81 +1432,16 @@ def _recover_double_invalidated_plan(store, m, row: dict, postmortem: dict,
 
 def recalibrate_horizon_anchors_once(store, m, now_ms: int,
                                      daily_plan: dict | None = None) -> dict:
-    """Create one replacement version of the active Monday and daily horizon anchors."""
-    from core import qf_horizons
-    if store is None:
-        raise ValueError("A persistent store is required to recalibrate locked anchors.")
-    horizons = ("1w", "1d")
-    anchors = {name: qf_horizons.window_bounds(name, now_ms) for name in horizons}
-    existing = {
-        name: store.qf_horizon_plan(name, anchors[name][0])
-        for name in horizons
-    }
-    needs_rebuild = []
-    blocked = []
-    for name in horizons:
-        row = existing[name]
-        if row is not None:
-            payload = row.get("payload") or {}
-            marker = (row.get("payload") or {}).get("recalibration")
-            if isinstance(marker, dict) and marker.get("anchor_open_ms") == anchors[name][0]:
-                continue
-            outcome = row.get("outcome") or {}
-            both_invalidated = (
-                bool(outcome.get("double_invalidated"))
-                or bool(outcome.get("invalidation_a_breached")
-                        and outcome.get("invalidation_b_breached"))
-            )
-            if isinstance(payload.get("auto_recovery"), dict):
-                continue
-            if not both_invalidated:
-                blocked.append(name)
-                continue
-        if anchors[name][1] > int(now_ms):
-            needs_rebuild.append(name)
-    if not needs_rebuild:
-        return {"recalibrated": (), "rows": existing, "blocked": tuple(blocked)}
-
-    rebuilt = qf_horizons.build_horizon_bundle(
-        m, now_ms, daily_plan=daily_plan, store=store)
-    recalibrated = []
-    for name in needs_rebuild:
-        payload = rebuilt.get(name) or {}
-        if not payload.get("available"):
-            continue
-        open_ms, close_ms = anchors[name]
-        previous = existing[name]
-        previous_version = int(previous.get("version") or 0) if previous else -1
-        if previous is not None:
-            store.update_qf_horizon_plan(
-                previous["id"], "SUPERSEDED", now_ms,
-                {"state": "SUPERSEDED", "reason": "one-time anchor recalibration",
-                 "superseded_by_version": previous_version + 1})
-        payload = qf_horizons.json_safe_copy(payload)
-        payload["window_open_ms"] = open_ms
-        payload["window_close_ms"] = close_ms
-        frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
-        if _horizon_plan_issue(
-                payload, open_ms, frames, qf_horizons.HORIZONS[name].base_candle):
-            raise RuntimeError(f"Refusing to persist an invalid recalibrated {name} plan.")
-        payload["recalibration"] = {
-            "anchor_open_ms": open_ms,
-            "recalibrated_at_ms": int(now_ms),
-            "source_version": previous_version if previous is not None else None,
-        }
-        store.put_qf_horizon_plan(
-            name, open_ms, close_ms, now_ms, previous_version + 1, payload,
-            status="SCENARIO A ACTIVE")
-        existing[name] = store.qf_horizon_plan(name, open_ms)
-        recalibrated.append(name)
-    return {"recalibrated": tuple(recalibrated), "rows": existing,
-            "blocked": tuple(blocked)}
+    """Anchor recalibration is disabled; only a new window may establish new levels."""
+    raise RuntimeError("QF anchors are immutable for their window and cannot be recalibrated.")
 
 
 def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
                          daily_plan: dict | None = None) -> tuple[dict | None, str | None]:
     """Advance the locked scenario state without changing its anchor payload."""
     from core import qf_audit_team
+    from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan)
     if row is None:
         return None, None
@@ -1529,6 +1452,8 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
     payload = row.get("payload") or {}
     status = str(row.get("status") or "SCENARIO A ACTIVE").upper()
     if status == "DOUBLE INVALIDATION — DRAWING BOARD":
+        if horizon in ("1w", "1M"):
+            return row, status
         recovered = _recover_double_invalidated_plan(
             store, m, row, row.get("outcome") or {}, now_ms, daily_plan)
         return recovered, "DOUBLE INVALIDATION — DRAWING BOARD"
@@ -1732,6 +1657,8 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
                 store, horizon, payload, outcome, "DOUBLE INVALIDATION — DRAWING BOARD", now_ms)
             outcome.update(audit)
             failed_row = store.qf_horizon_plan(horizon, row["window_open_ms"]) or row
+            if horizon in ("1w", "1M"):
+                return failed_row, "DOUBLE INVALIDATION — DRAWING BOARD"
             recovered = _recover_double_invalidated_plan(
                 store, m, failed_row, outcome, now_ms, daily_plan)
             return recovered, "DOUBLE INVALIDATION — DRAWING BOARD"
@@ -1783,6 +1710,7 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
     """Grade expired windows before creating or monitoring current-window anchors."""
     persisted = []
     from core import qf_horizons
+    m = qf_horizons.sanitize_spot_tick(m, now_ms)
     cleanup_broken_audit_rows(store)
     from core import quant_forecast as qf
     frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
@@ -1813,7 +1741,9 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
         outcome = grade_horizon_forecast(row, frames)
         if outcome is not None:
             status = str(row.get("status") or "").upper()
-            if was_superseded:
+            if (outcome.get("target_hit") and outcome.get("invalidation_held")):
+                final_status = "SCENARIO A TARGET HIT"
+            elif was_superseded:
                 final_status = "SUPERSEDED"
             elif outcome.get("double_invalidated"):
                 final_status = "DOUBLE INVALIDATION — DRAWING BOARD"
@@ -1843,7 +1773,7 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
             if inserted:
                 record_audit_lesson(summary=lesson,
                                     root_cause=str(outcome.get("root_cause") or lesson),
-                                    hit=outcome.get("verdict") == "MET")
+                                    hit=outcome.get("verdict") in ("HIT", "MET"))
 
     order = ("1M", "1w", "1d", "4h", "1h")
     existing = {}

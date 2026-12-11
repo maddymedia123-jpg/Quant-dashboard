@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import html
-import hmac
 import json
 import os
 import time
@@ -17,7 +16,6 @@ import types
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-from streamlit.errors import StreamlitSecretNotFoundError
 
 
 def _drop_stale_modules() -> None:
@@ -60,10 +58,11 @@ from core.traps import desk_timeframes, find_candidates, tf_label
 from core.agents.live_recon import build_state, run_live_recon
 from core.agents import handshake
 from core.agents.recon_profiles import LIVE, PROFILES
-from core import live_accuracy, live_anchor, pipeline
+from core import live_accuracy, live_anchor
+from core.anchors import read_verdict
 from core.config import CATEGORIES, CHART_VIEWS, MACRO_EVENTS, TTL
 from core.data.market import assemble, load_context, load_spot
-from core.derived import enrich_dominance, enrich_futures, record_dominance, record_sample
+from core.derived import enrich_dominance, enrich_futures
 from core.indicators import desk_derivs
 from core.indicators.category import analyze_category
 from core.indicators.early_warning import early_warnings
@@ -206,11 +205,11 @@ run_clicked = _run_col.button(
 
 with st.spinner("Loading market data"):
     m = assemble(_spot(), _context())
+from core import qf_horizons
+m = qf_horizons.sanitize_spot_tick(m, int(time.time() * 1000))
 try:
     _store_early = _live_store()
     _now_early = int(time.time() * 1000)
-    record_sample(_store_early, m.futures, _now_early)
-    record_dominance(_store_early, m.dominance, _now_early)
     m = m.model_copy(update={"futures": enrich_futures(_store_early, m.futures, _now_early),
                              "dominance": enrich_dominance(_store_early, m.dominance, _now_early)})
 except Exception as e:  # noqa: BLE001 - derived fields are optional
@@ -407,10 +406,10 @@ if not isinstance(st.session_state.get("recon"), dict):
 
 report = st.session_state.get("trap_report")
 
-# ---------- anchoring + accuracy ----------
-# The same pass the 24/7 worker runs each minute (core.pipeline): anchor each desk, score what is due,
-# settle the traps price has answered, score the war-room windows whose candle closed.
-classification = report.director.trap_classification if (report is not None and report.director is not None) else None
+# ---------- read-only ledger views ----------
+# The background worker owns scoring, settlement, plan generation and alert persistence.
+classification = (report.director.trap_classification
+                  if report is not None and report.director is not None else None)
 st.session_state.setdefault("trap_sweep", None)
 from core import qf_alerts, qf_horizons, qf_selfaudit
 
@@ -418,19 +417,10 @@ _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
 _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
                          if row.get("status") == "active"), None)
 _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
-try:
-    # QF grades expired horizon windows before it persists anchors for the new PKT windows.
-    _qf_grade_result = qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
-except Exception as _e:  # noqa: BLE001 - keep every app screen grading QF windows
-    _qf_grade_result = {}
-    st.warning(f"Quant Forecast grading could not refresh ({type(_e).__name__}): {_e}")
-
-_ledger = pipeline.ledger(store, m, analyses, now_ms, classification)
-verdicts = _ledger.verdicts
-for _t in _ledger.settled:
-    st.sidebar.caption(f"TRAP: {_t['side']} {_t['timeframe']} {_t['status'].replace('_', ' ')}")
-for _p in _ledger.problems:
-    st.warning(f"Ledger step unavailable this refresh ({_p}).")
+verdicts = {
+    key: read_verdict(store, key, analysis, m, classification, now_ms)
+    for key, analysis in analyses.items()
+}
 
 if not (m.spot.last or analyses) and store.traps(status="active", limit=1):
     # silence here would leave anchored traps rendering as live with no hint that nothing is
@@ -995,48 +985,6 @@ def build_trade_plan(asset: str, side: str, entry: float, given_stop: float | No
     return plan, stop, targets
 
 
-def _alerts_may_send() -> bool:
-    """Fixture data is not the market: a page running on the offline fixtures detects and logs alerts but
-    never sends them, so a local check (or a test) cannot push an invented move to a real channel."""
-    from core.data.market import _offline
-    return not _offline()
-
-
-def market_alert_pass() -> None:
-    """Plan alerts, held cascade alerts, TRAP calls and the Market Pulse: the same pass the 24/7 worker
-    runs (core.pipeline). With both running, the store's one-statement claim decides who sends."""
-    r = pipeline.market_alerts(store, m, analyses, now_ms, _secrets(), _alerts_may_send())
-    if r.problems:
-        st.session_state["market_alert_problem"] = r.problems[0]
-
-
-if m.spot.available:
-    try:
-        market_alert_pass()
-    except Exception as e:  # noqa: BLE001 - alerting must never blank the page
-        st.sidebar.caption(f"Market alerts unavailable this refresh: {e}")
-    if st.session_state.get("market_alert_problem"):
-        st.sidebar.caption(f"Alerts: {st.session_state.pop('market_alert_problem')}")
-
-
-def _trade_watch(category: str) -> dict | None:
-    """The desk's current read for the pre-invalidation check, from the cached desk state."""
-    try:
-        profile = PROFILES[category]
-        return trades.flow_and_walls(_desk_state(category, _data_stamp()), profile.timeframes[1],
-                                     desk_derivs.gamma_for(category, m))
-    except Exception:  # noqa: BLE001 - the check is extra; the stop and target alerts are not
-        return None
-
-
-def trade_alert_pass(row: dict, prog) -> None:
-    """Detect what has happened to a pinned trade, log it once, and push whatever a channel accepts."""
-    r = pipeline.trade_alerts(store, row, prog, now_ms, _secrets(), _alerts_may_send(),
-                              watch=_trade_watch(str(row.get("category") or "live")))
-    for note in r.problems[:1]:
-        st.caption(f"Alerts: {note}")
-
-
 @st.dialog("Kill this trade?")
 def _kill_dialog(row: dict, price_now) -> None:
     st.markdown(f"<p>#{row['id']} {html.escape(str(row['side']))} {html.escape(str(row['asset']))} from "
@@ -1206,12 +1154,6 @@ if screen == "trade":
             st.error(f"Trade #{row['id']} ({row.get('asset')} {row.get('side')}) could not be drawn "
                      f"({type(e).__name__}: {e}). Its levels: entry {row.get('entry')}, "
                      f"stop {row.get('stop')}.")
-        if prog is not None:
-            try:
-                trade_alert_pass(row, prog)
-            except Exception as e:  # noqa: BLE001
-                st.caption(f"Alerts unavailable for #{row['id']}: {e}")
-
         b1, b2, note, b3 = st.columns([1, 1, 2.2, 1], vertical_alignment="center")
         note.caption("Live block refreshed "
                      + (f"{panels._trap_age(row.get('refreshed_ms'), now_ms)} ago" if row.get("refreshed_ms")
@@ -1472,44 +1414,6 @@ if screen == "qf":
         "The day's plan anchored at 05:00 PKT: direction or range, the one-line directive, the low and high "
         "with their times, the whole-day invalidation. Set your levels and walk away; the bot watches every "
         "minute and lights up Scenario B if the day's structure breaks."))
-    _qf_recalibration_notice = st.session_state.pop("qf_recalibration_notice", None)
-    if _qf_recalibration_notice:
-        st.success(_qf_recalibration_notice)
-
-    def _qf_render_admin_controls() -> None:
-        with st.expander("System Diagnostics & Admin", expanded=False):
-            _admin_key = os.getenv("QF_ADMIN_KEY")
-            if not _admin_key:
-                try:
-                    _admin_key = st.secrets.get("QF_ADMIN_KEY")
-                except StreamlitSecretNotFoundError:
-                    _admin_key = None
-            if not _admin_key:
-                st.caption("Admin override is unavailable until QF_ADMIN_KEY is configured.")
-                return
-            _entered_key = st.text_input(
-                "Do Not Touch — Admin Override Key",
-                type="password",
-                key="qf_admin_override_key",
-            )
-            if st.button(
-                    "Recalibrate Anchor Once",
-                    key="qf_recalibrate_anchor_once",
-                    help="Create a versioned replacement while preserving the original PKT anchors."):
-                if not hmac.compare_digest(str(_entered_key), str(_admin_key)):
-                    st.error("Admin override key did not match; no plans were changed.")
-                    return
-                _qf_reset = qf_selfaudit.recalibrate_horizon_anchors_once(
-                    store, m, now_ms, _qf_daily_context)
-                _qf_reset_names = ", ".join(name.upper() for name in _qf_reset["recalibrated"])
-                st.session_state["qf_recalibration_notice"] = (
-                    f"Recalibrated {_qf_reset_names} at their existing 05:00 PKT anchors."
-                    if _qf_reset_names else
-                    "No anchor was recalibrated: both Scenario A and Scenario B must be invalidated "
-                    "within the same active window before an existing anchor can be replaced.")
-                st.session_state.get("qf_horizon_bundle_cache", {}).clear()
-                st.rerun()
-
     _qf_horizon_label = st.segmented_control(
         "Quant Forecast horizon",
         ["1-Hour", "4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
@@ -1522,7 +1426,6 @@ if screen == "qf":
         "1-Week": "1w", "1-Month": "1M",
     }[_qf_horizon_label]
 
-    _qf_existing_horizons = {}
     _qf_horizon_rows = {}
     for _existing_horizon in ("1M", "1w", "1d", "4h", "1h"):
         _existing_open = qf_horizons.candle_open_ms(_existing_horizon, now_ms)
@@ -1538,31 +1441,16 @@ if screen == "qf":
             )
         if _existing_row is not None:
             _qf_horizon_rows[_existing_horizon] = _existing_row
-            _qf_existing_horizons[_existing_horizon] = {
-                **(_existing_row.get("payload") or {}),
-                "plan_status": _existing_row.get("status") or "SCENARIO A ACTIVE",
-            }
-    _qf_bundle_key = (
-        round(float(m.spot.last or 0.0)),
-        int(now_ms // 60_000),
-        int((_qf_daily_context or {}).get("version") or 0),
-        tuple((horizon, row.get("version"), row.get("status"))
-              for horizon, row in sorted(_qf_horizon_rows.items())),
-        tuple(qf_horizons.candle_open_ms(horizon, now_ms)
-              for horizon in ("1h", "4h", "1d", "1w", "1M")),
-    )
-    _qf_bundle_cache = st.session_state.setdefault("qf_horizon_bundle_cache", {})
-    _qf_bundle = _qf_bundle_cache.get(_qf_bundle_key)
-    if _qf_bundle is None:
-        _qf_bundle = qf_horizons.build_horizon_bundle(
-            m, now_ms, daily_plan=_qf_daily_context,
-            existing_horizons=_qf_existing_horizons, store=store)
-        _qf_bundle_cache[_qf_bundle_key] = _qf_bundle
-        if len(_qf_bundle_cache) > 8:
-            _qf_bundle_cache.pop(next(iter(_qf_bundle_cache)))
+    _qf_bundle = {
+        horizon: {
+            **qf_horizons.json_safe_copy(row.get("payload") or {}),
+            "plan_status": row.get("status") or "SCENARIO A ACTIVE",
+        }
+        for horizon, row in _qf_horizon_rows.items()
+    }
 
-    _qf_decision_sim = _qf_bundle.get(
-        _qf_horizon, {"available": False, "horizon": _qf_horizon})
+    _qf_decision_sim = qf_horizons.json_safe_copy(_qf_bundle.get(
+        _qf_horizon, {"available": False, "horizon": _qf_horizon}))
     if _qf_horizon in _qf_horizon_rows:
         _qf_decision_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
     qf_horizons.apply_active_scenario(
@@ -1572,8 +1460,8 @@ if screen == "qf":
     panels.render(panels.qf_horizon_decision_html(_qf_decision_sim, now_ms=now_ms))
 
     if _qf_horizon != "1d":
-        _qf_sim = _qf_bundle.get(
-            _qf_horizon, {"available": False, "horizon": _qf_horizon})
+        _qf_sim = qf_horizons.json_safe_copy(_qf_bundle.get(
+            _qf_horizon, {"available": False, "horizon": _qf_horizon}))
         _qf_sim["previous_window_verdict"] = qf_selfaudit.previous_window_verdict(
             store, _qf_horizon, now_ms)
         if _qf_horizon in _qf_horizon_rows:
@@ -1585,6 +1473,10 @@ if screen == "qf":
         qf_horizons.apply_active_scenario(
             _qf_sim, str(_qf_sim.get("plan_status") or "SCENARIO A ACTIVE"),
             _qf_bundle)
+        if not _qf_sim.get("available"):
+            st.info("No stored forecast is available for this horizon yet. "
+                    "The worker will create it at the next scheduled PKT anchor.")
+            st.stop()
         if "DOUBLE INVALIDATION" in str(_qf_sim.get("plan_status") or "").upper():
             st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
                      "No new directional call until the next scheduled PKT anchor.")
@@ -1613,10 +1505,9 @@ if screen == "qf":
             _qf_horizon_audit = qf_selfaudit.horizon_audit(store, _qf_horizon, m.spot.frames)
             panels.render(panels.qf_horizon_audit_html(_qf_horizon_audit))
         panels.render(panels.qf_level_odds_html(_qf_sim))
-        _qf_render_admin_controls()
         st.stop()
     else:
-        # The 1-Day sub-page remains the existing live-audited plan and storage path.
+        # The 1-Day sub-page is read from the worker-persisted daily plan.
         pass
 
     _qf_day = qf_alerts.qf.day_start(now_ms)
@@ -1678,7 +1569,8 @@ if screen == "qf":
         with _qf_side:
             from core import qf_selfaudit, qf_weekly
             try:
-                _qf_week = qf_weekly.ensure(store, analyses.get("weekly"), desk_derivs.gamma_for("weekly", m), now_ms, m.spot.last)
+                _qf_week_row = store.qf_week(qf_weekly.week_start(now_ms))
+                _qf_week = _qf_week_row["payload"] if _qf_week_row else None
             except Exception as _e:  # noqa: BLE001 - the week's note must not blank the screen
                 _qf_week, _qf_problem = None, _qf_problem or f"Monday plan unavailable: {_e}"
             try:
@@ -1733,7 +1625,6 @@ if screen == "qf":
                        "behind it), with Scenario B; LOCKOUT MODE after the second failed plan. The target widens once "
                        "when open interest or taker flow shows more force than the simulation gave it. The AI writes "
                        "the words once per plan and never sets a number.")
-    _qf_render_admin_controls()
 
 # ---------- phone footer: the feed list, which lives in the folded-away sidebar on a desktop ----------
 if screen == "papu":

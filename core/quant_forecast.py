@@ -434,6 +434,24 @@ def build_plan(h1: pd.DataFrame, now_ms: int, end_ms: int, price: float, *, vers
         plan["event_regime"] = dict(event)
     if macro_windows:
         plan["macro_windows"] = macro_windows
+    candles = projected_candles(plan)
+    if candles:
+        plan["projected_candles"] = candles
+        start_price = float(candles[0]["open"])
+        end_price = float(candles[-1]["close"])
+        move = (end_price - start_price) / start_price if start_price else 0.0
+        directional_regime = (
+            "BULLISH" if move >= 0.0025 else
+            "BEARISH" if move <= -0.0025 else
+            "RANGE"
+        )
+        plan["directional_regime"] = directional_regime
+        plan["exact_target_price"] = round(
+            max(candle["high"] for candle in candles) if directional_regime == "BULLISH"
+            else min(candle["low"] for candle in candles) if directional_regime == "BEARISH"
+            else end_price,
+            2,
+        )
     plan["scenario_a"], plan["scenario_b"] = scenarios(plan)
     return plan
 
