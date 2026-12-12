@@ -130,22 +130,24 @@ def _reconcile_outcome(payload: dict, outcome: dict) -> dict | None:
     fixed["direction_hit"] = bool(direction_hit)
 
     invalidation = _invalidation(
-        payload.get("weekly_invalidation"), payload.get("invalidation"))
-    invalidation_held = not (
-        invalidation.get("below") is not None
-        and low <= float(invalidation["below"])
-        or invalidation.get("above") is not None
-        and high >= float(invalidation["above"])
-    )
+        payload.get("weekly_invalidation"), payload.get("invalidation_a"),
+        payload.get("invalidation"))
     invalidation_a_breached = bool(
         invalidation.get("below") is not None
         and actual_close <= float(invalidation["below"])
         or invalidation.get("above") is not None
         and actual_close >= float(invalidation["above"])
     )
+    invalidation_wick_touched = bool(
+        invalidation.get("below") is not None
+        and low <= float(invalidation["below"])
+        or invalidation.get("above") is not None
+        and high >= float(invalidation["above"])
+    )
+    invalidation_held = not invalidation_a_breached
     fixed["invalidation_held"] = bool(invalidation_held)
     fixed["invalidation_a_breached"] = invalidation_a_breached
-    fixed["invalidation_wick_touched"] = not invalidation_held
+    fixed["invalidation_wick_touched"] = invalidation_wick_touched
 
     target = _target(payload, outcome)
     target_hit = bool(outcome.get("target_hit") or outcome.get("target_hit_ms")
@@ -286,18 +288,29 @@ def _anomalies(rows: list[dict], dataset: str, now_ms: int) -> list[dict]:
         actual_high = _float(_value(outcome, "actual_high", "realized_high", "high"))
         actual_low = _float(_value(outcome, "actual_low", "realized_low", "low"))
         invalidation = _invalidation(
-            payload.get("weekly_invalidation"), payload.get("invalidation"),
-            outcome.get("invalidation"))
+            payload.get("weekly_invalidation"), payload.get("invalidation_a"),
+            payload.get("invalidation"), outcome.get("invalidation"))
         if actual_high is not None and actual_low is not None and invalidation:
-            breached = (
+            wick_touched = (
                 invalidation.get("below") is not None
                 and actual_low <= float(invalidation["below"])
                 or invalidation.get("above") is not None
                 and actual_high >= float(invalidation["above"])
             )
-            if outcome.get("invalidation_held") is not None and (
-                    bool(outcome["invalidation_held"]) == breached):
-                add("invalidation_held contradicts intrawindow high/low")
+            actual_close = _float(_value(outcome, "actual_close", "realized_close", "close"))
+            hard_breached = actual_close is not None and (
+                invalidation.get("below") is not None
+                and actual_close <= float(invalidation["below"])
+                or invalidation.get("above") is not None
+                and actual_close >= float(invalidation["above"])
+            )
+            if (actual_close is not None
+                    and outcome.get("invalidation_held") is not None
+                    and bool(outcome["invalidation_held"]) == hard_breached):
+                add("invalidation_held contradicts hard-close invalidation")
+            if (outcome.get("invalidation_wick_touched") is not None
+                    and bool(outcome["invalidation_wick_touched"]) != wick_touched):
+                add("invalidation_wick_touched contradicts intrawindow high/low")
         attribution = _dict(payload.get("factor_attribution"))
         score = _float(attribution.get("net_score", payload.get("net_drift")))
         regime = str(attribution.get("regime") or "").lower()
@@ -439,8 +452,13 @@ def _repair_rows(store, day_rows: list[dict],
             if corrected != original or target_hit_ms != row.get("target_hit_ms"):
                 counts["horizon_plans"] += 1
                 if apply:
+                    prior_status = str(row.get("status") or "").upper()
+                    repaired_status = (
+                        "SUPERSEDED" if prior_status == "SUPERSEDED"
+                        else str(corrected.get("status") or row.get("status") or "CLOSED")
+                    )
                     store.update_qf_horizon_plan(
-                        row["id"], str(corrected.get("status") or row.get("status") or "CLOSED"), now_ms,
+                        row["id"], repaired_status, now_ms,
                         corrected, score=(
                             row.get("scored_ms") is None
                             and bool(corrected.get("graded"))),

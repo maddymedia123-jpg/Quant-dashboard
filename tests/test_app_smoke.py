@@ -114,6 +114,26 @@ def test_every_screen_renders_on_its_own(app):
         assert not at.exception, (screen, [e.value for e in at.exception])
 
 
+def test_quant_forecast_page_never_mutates_plan_ledgers(app, monkeypatch):
+    mutating_methods = (
+        "put_qf_plan", "set_qf_payload", "close_qf_plan", "score_qf_plan",
+        "repair_qf_plan_audit", "put_qf_horizon_forecast", "put_qf_horizon_plan",
+        "supersede_qf_horizon_plan_versions", "update_qf_horizon_plan",
+        "repair_qf_selfaudit", "put_qf_selfaudit", "put_qf_calibration_state",
+        "put_qf_daily_decision", "score_qf_daily_decision",
+    )
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("The Quant Forecast page must not write forecast or audit ledgers")
+
+    for name in mutating_methods:
+        if hasattr(Store, name):
+            monkeypatch.setattr(Store, name, forbidden)
+
+    qf_page = visit(app, "qf")
+    assert not qf_page.exception, [e.value for e in qf_page.exception]
+
+
 def test_only_the_open_screen_renders(app):
     markdown = " ".join(m.value for m in app.markdown)
     assert "4-hour anchored summary" in markdown and "Daily anchored summary" not in markdown

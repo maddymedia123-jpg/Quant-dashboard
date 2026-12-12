@@ -20,12 +20,13 @@ def test_reconcile_outcome_corrects_direction_invalidation_target_and_error():
     fixed = _reconcile_outcome(payload, original)
 
     assert fixed["direction_hit"] is False
-    assert fixed["invalidation_held"] is False
+    assert fixed["invalidation_held"] is True
     assert fixed["invalidation_a_breached"] is False
+    assert fixed["invalidation_wick_touched"] is True
     assert fixed["target_hit"] is True
     assert fixed["avg_price_error_usd"] == -11.0
     assert fixed["avg_price_error_pct"] == round(-11 / 108 * 100, 4)
-    assert fixed["verdict"] == "INVALIDATED"
+    assert fixed["verdict"] == "HIT"
     metrics = _metric_rows([], {"1w": [{
         "window_open_ms": 1_700_000_000_000, "scored_ms": 1_700_000_100_000,
         "status": "GRADED", "outcome": fixed,
@@ -64,7 +65,9 @@ def test_repair_is_idempotent_and_persists_horizon_selfaudit():
     assert first["horizon_plans"] == 1
     assert repaired["status"] == "SUPERSEDED"
     assert repaired["outcome"]["target_hit"] is True
-    assert repaired["outcome"]["invalidation_held"] is False
+    assert repaired["outcome"]["invalidation_held"] is True
+    assert repaired["outcome"]["invalidation_a_breached"] is False
+    assert repaired["outcome"]["verdict"] == "HIT"
     assert second["horizon_plans"] == 0
     assert second["selfaudits"] == 0
     store.close()

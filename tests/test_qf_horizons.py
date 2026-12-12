@@ -122,6 +122,39 @@ def test_spot_tick_more_than_fifteen_percent_from_closed_hour_is_rejected(caplog
     assert "Ignoring outlier spot tick" in caplog.text
 
 
+def test_outlier_spot_tick_cannot_trigger_horizon_invalidation_or_wick_warning():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    market = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    market.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [opened, opened + HOUR],
+        "open": [100.0, 100.0], "high": [101.0, 101.0],
+        "low": [99.0, 99.0], "close": [100.0, 100.0],
+    })
+    market.spot.last = 70.0
+    store = Store(":memory:")
+    payload = {
+        "available": True, "horizon": "4h", "created_ms": opened,
+        "origin": 100.0, "projected_high": {"price": 110.0},
+        "projected_low": {"price": 90.0}, "exact_target_price": 110.0,
+        "invalidation": {"below": 95.0},
+    }
+    store.put_qf_horizon_plan(
+        "4h", opened, closed, opened, 0, payload, status="SCENARIO A ACTIVE")
+
+    row, event = qf_selfaudit.monitor_horizon_plan(
+        store, market, "4h", opened + 2 * HOUR)
+
+    assert market.spot.last == 70.0
+    assert event is None
+    assert row["status"] == "SCENARIO A ACTIVE"
+    assert row.get("outcome") is None
+    store.close()
+
+
 def test_all_horizon_specs_and_paths():
     m = _market()
     for horizon in ("1h", "4h", "1w", "1M"):
@@ -467,11 +500,14 @@ def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
         previous = close
 
     plan = {
-        "created_ms": start, "end_ms": start + 24 * HOUR, "origin": 100.0,
+        "day_ms": start, "created_ms": start, "end_ms": start + 24 * HOUR,
+        "version": 0, "origin": 100.0, "p_scenario_a": 0.6,
         "regime": "bullish", "hours": hours, "projected_candles": candles,
+        "scenario_a": "Higher: the plan remains anchored.",
         "projected_high": {"price": 110.0, "t_ms": start + 3 * HOUR},
         "projected_low": {"price": 90.0, "t_ms": start + 6 * HOUR},
-        "levels": [], "parts": {},
+        "invalidation": {"below": 85.0},
+        "levels": [], "parts": {}, "windows": [],
     }
     nodes = qf_tree.timeline_tree(plan, start)
 
@@ -489,6 +525,13 @@ def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
     rendered = panels.qf_timeline_html(plan, start)
     assert "Projected path" in rendered
     assert "Projected high:</strong> $110" not in rendered
+    from core import qf_alerts
+
+    alert = qf_alerts.plan_headline(plan, now_ms=start)
+    path_lines = [line for line in alert.splitlines() if "Price projected" in line]
+    assert len(path_lines) == 3
+    assert len(set(path_lines)) == 3
+    assert "$110.00" not in path_lines[1]
 
 
 def test_horizon_audit_shows_loaded_postmortems_during_an_active_window():
@@ -2193,26 +2236,47 @@ def test_long_horizon_anchor_payloads_are_immutable_inside_the_window():
     now = 1_700_100_000_000
     for horizon in ("1M", "1w", "1d"):
         opened, closed = qf_horizons.window_bounds(horizon, now)
+        origin = qf_horizons._window_open_price(
+            m.spot.frames[qf_horizons.HORIZONS[horizon].base_candle],
+            opened, qf_horizons.HORIZONS[horizon].bar_ms)
         payload = {
             "available": True, "horizon": horizon,
-            "scenario_a": {"direction": "BEARISH", "expected_close": 98_000},
-            "scenario_b_plan": {"direction": "BULLISH", "expected_close": 102_000},
-            "projected_high": {"price": 105_000, "t_ms": opened + 1},
-            "projected_low": {"price": 95_000, "t_ms": opened + 2},
-            "projected_close": {"price": 98_000, "t_ms": closed},
-            "invalidation_a": {"above": 106_000},
-            "invalidation_b": {"below": 94_000},
+            "origin": origin, "directional_regime": "BEARISH",
+            "exact_target_price": round(origin * 0.98, 2),
+            "invalidation": {"above": round(origin * 1.06, 2)},
+            "scenario_a": {"direction": "BEARISH", "expected_close": round(origin * 0.98, 2)},
+            "scenario_b_plan": {"direction": "BULLISH", "expected_close": round(origin * 1.02, 2)},
+            "projected_high": {"price": round(origin * 1.05, 2), "t_ms": opened + 1},
+            "projected_low": {"price": round(origin * 0.95, 2), "t_ms": opened + 2},
+            "projected_close": {"price": round(origin * 0.98, 2), "t_ms": closed},
+            "invalidation_a": {"above": round(origin * 1.06, 2)},
+            "invalidation_b": {"below": round(origin * 0.94, 2)},
         }
         first = qf_selfaudit.ensure_horizon_plan(
             store, m, horizon, now, prebuilt_payload=payload)
         original = json.loads(json.dumps(first["payload"]))
-        changed = {**payload, "scenario_a": {"direction": "BULLISH"}}
+        changed = {
+            **payload,
+            "origin": round(origin * 1.04, 2),
+            "directional_regime": "BULLISH",
+            "exact_target_price": round(origin * 1.08, 2),
+            "invalidation": {"below": round(origin * 0.95, 2)},
+            "scenario_a": {"direction": "BULLISH"},
+        }
         second = qf_selfaudit.ensure_horizon_plan(
             store, m, horizon, now + HOUR, prebuilt_payload=changed)
         assert second["id"] == first["id"]
         assert second["version"] == first["version"] == 0
         assert second["status"] == "SCENARIO A ACTIVE"
         assert second["payload"] == original
+        assert {
+            key: second["payload"][key]
+            for key in ("origin", "directional_regime", "exact_target_price", "invalidation")
+        } == {
+            "origin": origin, "directional_regime": "BEARISH",
+            "exact_target_price": round(origin * 0.98, 2),
+            "invalidation": {"above": round(origin * 1.06, 2)},
+        }
         assert len(store.qf_horizon_plans(horizon, limit=10)) == 1
     store.close()
 
@@ -2514,7 +2578,7 @@ def test_target_hit_with_held_invalidation_is_a_scenario_a_win():
         "timestamp": [opened + index * HOUR for index in range(4)],
         "open": [100.0, 101.0, 103.0, 104.0],
         "high": [102.0, 104.0, 106.0, 105.0],
-        "low": [99.0, 100.0, 102.0, 103.0],
+        "low": [99.0, 94.0, 102.0, 103.0],
         "close": [101.0, 103.0, 104.0, 104.0],
     })
     payload = {
@@ -2531,6 +2595,8 @@ def test_target_hit_with_held_invalidation_is_a_scenario_a_win():
 
     assert outcome["target_hit"] is True
     assert outcome["invalidation_held"] is True
+    assert outcome["invalidation_a_breached"] is False
+    assert outcome["invalidation_wick_touched"] is True
     assert outcome["verdict"] == "HIT"
     assert outcome["call_hit"] is True
     assert outcome["scenario_a_hit"] is True

@@ -519,10 +519,14 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         or payload.get("invalidation") or {}
     )
     inv = invalidation_a
-    invalidation_held = not (
-        inv.get("below") is not None and lo <= float(inv["below"])
-        or inv.get("above") is not None and hi >= float(inv["above"])
+    close_prices = actual["close"].astype(float)
+    hard_invalidation_breached = bool(
+        inv.get("below") is not None
+        and bool((close_prices <= float(inv["below"])).any())
+        or inv.get("above") is not None
+        and bool((close_prices >= float(inv["above"])).any())
     )
+    invalidation_held = not hard_invalidation_breached
     predicted = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
     range68 = payload.get("range_68") or ()
     range_width = (max(0.0, float(range68[1]) - float(range68[0]))
@@ -640,7 +644,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         payload.get("scenario_b_plan") or {}).get("target") or {}
     invalidation_b = payload.get("invalidation_b") or {}
     a_breach_mask = np.zeros(len(actual), dtype=bool)
-    actual_closes = actual["close"].astype(float).to_numpy()
+    actual_closes = close_prices.to_numpy()
     if invalidation_a.get("below") is not None:
         a_breach_mask |= actual_closes <= float(invalidation_a["below"])
     if invalidation_a.get("above") is not None:
