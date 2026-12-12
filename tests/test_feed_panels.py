@@ -40,10 +40,10 @@ def market(**over) -> dict:
 
 
 def preds(markets=None, **over) -> PredictionSnapshot:
-    return PredictionSnapshot(source="voxodds",
+    return PredictionSnapshot(source="polymarket",
                               markets=markets if markets is not None else [market()],
                               attribution=over.pop("attribution",
-                                                   "Data from Polymarket. Powered by VoxOdds."),
+                                                   "Data from Polymarket's public Gamma API. Execution quality is not rated."),
                               retrieved_ms=NOW - 60_000, **over)
 
 
@@ -141,7 +141,16 @@ def test_a_fragile_market_is_called_out_with_its_reason():
 
 
 def test_the_attribution_the_feed_asks_for_is_rendered():
-    assert "Data from Polymarket. Powered by VoxOdds." in panels.predictions_html(preds(), NOW)
+    assert "Data from Polymarket&#x27;s public Gamma API" in panels.predictions_html(preds(), NOW)
+
+
+def test_feed_status_simplifies_http_status_errors_without_rendering_urls_or_stacks():
+    error = ("HTTPStatusError: Client error '404 Not Found' for url "
+             "'https://voxodds.com/api/v1/markets'\nFor more information visit https://example.test")
+    rendered = panels.news_html(NewsSnapshot.unavailable("rss", error), NOW)
+    assert "HTTP 404" in rendered
+    assert "voxodds.com" not in rendered and "example.test" not in rendered
+    assert "HTTPStatusError" not in rendered
 
 
 def test_markets_can_be_filtered_to_one_asset():

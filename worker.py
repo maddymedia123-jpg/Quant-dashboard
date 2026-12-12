@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import logging
 import os
 import signal
@@ -98,7 +99,7 @@ def one_pass(store: Store, now_ms: int | None = None, market=None) -> pipeline.P
     pipeline.all_trade_alerts(store, m.spot.last, now, _secrets(), may_send, r,
                               watch_for=pipeline.desk_watcher(m, analyses, now))
     pipeline.closed_trade_alerts(store, now, _secrets(), may_send, r)    # a master card's own close, for one
-    book_report(store, now, r)
+    book_report(store, now, r, spot=m.spot.last)
     # election-day fix 6: the agents run on their own after a print settles or a day plan fails
     from core import scheduled_runs
     from core.agents.settings import load_settings
@@ -106,7 +107,8 @@ def one_pass(store: Store, now_ms: int | None = None, market=None) -> pipeline.P
     return r
 
 
-def book_report(store: Store, now_ms: int, r: pipeline.PassResult) -> None:
+def book_report(store: Store, now_ms: int, r: pipeline.PassResult,
+                spot: float | None = None) -> None:
     """The last hour of the recorded order book (book_collector.py, this machine's file) as the scoop/sweep
     report on the shared store, for the dashboard. A machine with no recorder (the dashboard host, a dev
     box) writes nothing and says nothing: that is normal there. A recorder that has gone quiet is a
@@ -117,8 +119,22 @@ def book_report(store: Store, now_ms: int, r: pipeline.PassResult) -> None:
     except Exception as e:  # noqa: BLE001 - a broken book file must not stop the alerts
         r.problems.append(f"order book report failed: {type(e).__name__}: {e}")
         return
+    last = store.book_report(now_ms=now_ms, spot=spot)
     if rep.get("available"):
-        last = store.book_report()
+        mid = (rep.get("depth") or {}).get("mid", rep.get("mid"))
+        if spot is not None and mid is not None:
+            try:
+                reference, mid = float(spot), float(mid)
+                deviation = (
+                    abs(mid - reference) / reference
+                    if reference > 0 and math.isfinite(reference) and math.isfinite(mid)
+                    else float("inf")
+                )
+            except (TypeError, ValueError, ZeroDivisionError):
+                deviation = float("inf")
+            if deviation > store.BOOK_REPORT_MAX_SPOT_DEVIATION:
+                log.warning("order book: ignoring report mid outside the spot sanity band")
+                return
         if last and now_ms - int(last["ts_ms"]) < BOOK_REPORT_GAP_MS:
             return                      # the stored report stands: a rewrite every pass was a page or two of sync a minute
         store.put_book_report(now_ms, rep)

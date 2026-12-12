@@ -1,39 +1,26 @@
-"""Polymarket odds via VoxOdds (keyless): what the crowd is actually pricing, and whether it is tradeable.
-
-Polymarket's own Gamma API is the primary source and is keyless too, but it hands back everything - a
-top-volume query returned a Dota 2 match - so it would need filtering and would still say nothing about
-whether a quote can be filled. VoxOdds filters by category and adds an execution band per market
-(`clean`, `watch`, `fragile`) with the flags behind it, which is the difference between a number and a
-number you can act on. A 6% probability on a market flagged "extreme price" with thin depth is not a 6%
-forecast, and showing it as one would be the same error as presenting a confluence score as a win rate.
-
-The feed asks for attribution ("Data from Polymarket. Powered by VoxOdds."); it is carried through and
-rendered, not dropped."""
+"""Public Polymarket odds, filtered to crypto and macro markets."""
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
+import math
 from datetime import datetime, timezone
 
 import httpx
 
+from core.data import blocklist
 from core.data.types import PredictionSnapshot
 
 log = logging.getLogger(__name__)
 
-URL = "https://voxodds.com/api/v1/markets"
+URL = "https://gamma-api.polymarket.com/markets"
 HEADERS = {"User-Agent": "trap-intel-dashboard/1.0"}
-CATEGORY = "Crypto"
-# 60 requests a minute per IP, and this sits behind the 120-second context cache, so one call per refresh
-# is well inside it. Kept small so the panel stays readable rather than because of the limit.
-MAX_MARKETS = 40
+MAX_MARKETS = 300
 BANDS = ("clean", "watch", "fragile")
 ASSETS = (("BTC", ("bitcoin", "btc")), ("ETH", ("ethereum", "ether")), ("SOL", ("solana",)))
-# The Economics category also lists IPOs and company races; only the markets that move rates and risk are
-# kept, and they are tagged MACRO so a panel can ask for them the way it asks for BTC.
-MACRO_CATEGORY = "Economics"
-MACRO_WORDS = ("fed ", "fed?", "interest rate", "rate hike", "rate cut", "bps", "fomc", "cpi", "inflation",
-               "recession", "unemployment", "jobs report", "payroll", "gdp")
+MACRO_WORDS = ("fed", "interest rate", "rate hike", "rate cut", "bps", "fomc", "cpi", "inflation",
+               "recession", "unemployment", "jobs report", "payroll", "gdp", "treasury", "tariff")
+ATTRIBUTION = "Data from Polymarket's public Gamma API. Execution quality is not rated."
 
 
 def _ms(raw: str | None) -> int | None:
@@ -51,15 +38,15 @@ def _float(value) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    return out if out == out else None      # NaN is not a probability
+    return out if math.isfinite(out) else None
 
 
 def parse_markets(payload: dict, macro: bool = False) -> PredictionSnapshot:
     if not isinstance(payload, dict):
-        return PredictionSnapshot.unavailable("voxodds", f"unexpected payload {type(payload).__name__}")
+        return PredictionSnapshot.unavailable("polymarket", f"unexpected payload {type(payload).__name__}")
     rows = payload.get("markets")
     if not isinstance(rows, list):
-        return PredictionSnapshot.unavailable("voxodds", "no markets array in the response")
+        return PredictionSnapshot.unavailable("polymarket", "no markets array in the response")
 
     markets: list[dict] = []
     for row in rows[:MAX_MARKETS]:
@@ -93,10 +80,10 @@ def parse_markets(payload: dict, macro: bool = False) -> PredictionSnapshot:
         })
     if not markets:
         return PredictionSnapshot.unavailable(
-            "voxodds", f"no usable {'macro' if macro else 'crypto'} markets in the response")
+            "polymarket", f"no usable {'macro' if macro else 'crypto'} markets in the response")
 
     markets.sort(key=lambda m: -(m["volume_24h"] or 0.0))
-    return PredictionSnapshot(source="voxodds", markets=markets,
+    return PredictionSnapshot(source="polymarket", markets=markets,
                               attribution=str(payload.get("attribution") or "").strip(),
                               retrieved_ms=_ms(payload.get("retrieved_at")))
 
@@ -104,25 +91,97 @@ def parse_markets(payload: dict, macro: bool = False) -> PredictionSnapshot:
 def merge(crypto: PredictionSnapshot, macro: PredictionSnapshot) -> PredictionSnapshot:
     """Crypto and macro markets in one snapshot. Either half failing is a degraded feed that names it."""
     if not crypto.available and not macro.available:
-        return PredictionSnapshot.unavailable("voxodds", f"crypto: {crypto.error}; macro: {macro.error}")
+        return PredictionSnapshot.unavailable("polymarket", f"crypto: {crypto.error}; macro: {macro.error}")
     base = crypto if crypto.available else macro
     markets = (crypto.markets if crypto.available else []) + (macro.markets if macro.available else [])
     errors = [f"{n}: {s.error}" for n, s in (("crypto", crypto), ("macro", macro)) if not s.available]
-    return base.model_copy(update={"markets": sorted(markets, key=lambda m: -(m["volume_24h"] or 0.0)),
+    return base.model_copy(update={"source": "polymarket",
+                                   "markets": sorted(markets, key=lambda m: -(m["volume_24h"] or 0.0)),
                                    "error": "; ".join(errors) or None})
 
 
-async def _fetch(client: httpx.AsyncClient, category: str, macro: bool) -> PredictionSnapshot:
-    try:
-        r = await client.get(URL, params={"category": category}, headers=HEADERS)
-        r.raise_for_status()
-        return parse_markets(r.json(), macro=macro)
-    except Exception as e:  # noqa: BLE001 - provider boundary
-        # str(ReadTimeout()) is empty, which rendered as "No odds feed: ."
-        log.error("prediction markets (%s) unavailable: %s", category, e)
-        return PredictionSnapshot.unavailable("voxodds", f"{type(e).__name__}: {e}".strip(": "))
+def _gamma_array(value) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+        return decoded if isinstance(decoded, list) else []
+    return []
+
+
+def parse_gamma_markets(payload) -> PredictionSnapshot:
+    """Parse Gamma markets without implying that execution quality was measured."""
+    rows = payload if isinstance(payload, list) else (
+        payload.get("markets") if isinstance(payload, dict) else None)
+    if not isinstance(rows, list):
+        return PredictionSnapshot.unavailable("polymarket", "no markets array in the response")
+    markets = []
+    for row in rows[:MAX_MARKETS]:
+        if not isinstance(row, dict):
+            continue
+        question = str(row.get("question") or "").strip()
+        if not question:
+            continue
+        low = question.lower()
+        assets = [code for code, words in ASSETS if any(word in low for word in words)]
+        macro = any(word in low for word in MACRO_WORDS)
+        if not assets and not macro:
+            continue
+        outcomes = _gamma_array(row.get("outcomes"))
+        prices = _gamma_array(row.get("outcomePrices"))
+        yes_index = next((index for index, value in enumerate(outcomes)
+                          if str(value).strip().lower() == "yes"), 0)
+        probability = _float(prices[yes_index]) if yes_index < len(prices) else None
+        if probability is None or not 0.0 <= probability <= 1.0:
+            continue
+        if macro:
+            assets.append("MACRO")
+        slug = str(row.get("slug") or "").strip()
+        markets.append({
+            "id": str(row.get("id") or ""),
+            "question": question,
+            "probability": probability,
+            "outcome": str(outcomes[yes_index]) if yes_index < len(outcomes) else "Yes",
+            "volume_24h": _float(row.get("volume24hr", row.get("volume24h", row.get("volume")))),
+            "liquidity": _float(row.get("liquidity")),
+            "end_ms": _ms(row.get("endDate") or row.get("end_date")),
+            "days_left": None,
+            "uncertainty": None,
+            "band": "unknown",
+            "band_label": "",
+            "band_score": None,
+            "flags": [],
+            "band_reason": "Execution quality is not rated by the public feed.",
+            "url": f"https://polymarket.com/event/{slug}" if slug else "",
+            "assets": assets,
+        })
+    if not markets:
+        return PredictionSnapshot.unavailable(
+            "polymarket", "no usable crypto or macro markets in the response")
+    markets.sort(key=lambda market: -(market["volume_24h"] or 0.0))
+    return PredictionSnapshot(source="polymarket", markets=markets,
+                              attribution=ATTRIBUTION)
 
 
 async def fetch_predictions(client: httpx.AsyncClient) -> PredictionSnapshot:
-    crypto, macro = await asyncio.gather(_fetch(client, CATEGORY, False), _fetch(client, MACRO_CATEGORY, True))
-    return merge(crypto, macro)
+    source = "polymarket"
+    if blocklist.blocked(source):
+        return PredictionSnapshot.unavailable(source, blocklist.skipped(source))
+    try:
+        response = await client.get(
+            URL,
+            params={"active": "true", "closed": "false", "limit": MAX_MARKETS,
+                    "order": "volume24hr", "ascending": "false"},
+            headers=HEADERS,
+        )
+        response.raise_for_status()
+        return parse_gamma_markets(response.json())
+    except Exception as error:  # noqa: BLE001 - external provider boundary
+        status = blocklist.status_code(error)
+        reason = f"HTTP {status}" if status is not None else type(error).__name__
+        if not blocklist.note_failure(source, error):
+            log.warning("prediction markets unavailable (%s)", reason)
+        return PredictionSnapshot.unavailable(source, reason)

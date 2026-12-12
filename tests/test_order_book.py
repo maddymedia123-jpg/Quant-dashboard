@@ -130,13 +130,49 @@ def test_the_worker_writes_the_report_to_the_shared_store_and_the_drawer_shows_i
            "recorded": {"rows": 70, "since_ms": T0 - 3_600_000, "mb": 0.1}, "method": "x. Provisional."}
     monkeypatch.setattr(bm, "report", lambda now: rep)
     worker.book_report(store, T0 + M, pipeline.PassResult())
-    got = store.book_report()
+    got = store.book_report(now_ms=T0 + M, spot=80_000.0)
     assert got["ts_ms"] == T0 + M and got["sweeps"][0]["cleared_btc"] == 25.0
     html_ = panels.qf_book_html(got, T0 + 2 * M)
     assert "25.0 BTC" in html_ and "cleared" in html_ and "held" in html_ and "12.5 / 4.0 BTC" in html_
     assert "\n\n" not in html_ and "<pre" not in html_
     assert "not running" in panels.qf_book_html(got, T0 + 30 * M)
     assert "No order-book report yet" in panels.qf_book_html(None, T0)
+    store.close()
+
+
+def test_worker_does_not_store_an_order_book_mid_outside_the_spot_sanity_band(monkeypatch):
+    from core import pipeline
+    from core.store import Store
+    import worker
+
+    store = Store(":memory:")
+    report = {"available": True, "depth": {"mid": 100_000.0},
+              "minutes_in_window": 60, "sweeps": [], "scoops": []}
+    monkeypatch.setattr(bm, "report", lambda now: report)
+    worker.book_report(store, T0, pipeline.PassResult(), spot=80_000.0)
+
+    assert store.book_report(now_ms=T0, spot=80_000.0) is None
+    store.close()
+
+
+def test_store_purges_reports_older_than_a_day_and_outside_the_spot_sanity_band():
+    from core.store import Store
+
+    store = Store(":memory:")
+    now_ms = T0 + 2 * M
+    store.put_book_report(now_ms - 25 * 60 * M, {
+        "available": True, "depth": {"mid": 80_000.0}})
+    store.put_book_report(now_ms - M, {
+        "available": True, "depth": {"mid": 100_000.0}})
+    store.put_book_report(now_ms, {
+        "available": True, "depth": {"mid": 80_100.0}})
+
+    report = store.book_report(now_ms=now_ms, spot=80_000.0)
+
+    assert report and report["ts_ms"] == now_ms
+    with store._lock:
+        rows = store._conn.execute("SELECT ts_ms FROM book_reports ORDER BY ts_ms").fetchall()
+    assert [row["ts_ms"] for row in rows] == [now_ms]
     store.close()
 
 

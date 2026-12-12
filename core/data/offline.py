@@ -24,7 +24,7 @@ from core.data.fx import build as build_fx, dxy_series, parse_rates
 from core.data.macro import IDS as MACRO_IDS, build as build_macro
 from core.data.metals import parse_gold
 from core.data.news import merge, parse_aggregator, parse_feed
-from core.data.prediction import merge as merge_predictions, parse_markets
+from core.data.prediction import ATTRIBUTION, merge as merge_predictions, parse_markets
 from core.data.sentiment import parse_fng
 from core.data.stablecoins import parse_stablecoins
 from core.data.types import MarketSnapshot, NewsSnapshot, SpotSnapshot
@@ -65,6 +65,18 @@ def _fixture_taker_flow():
 def fixture_context() -> dict:
     liqs = _mark(parse_liquidations(_load("coinlobster_liquidations.json")))
     whales = _mark(parse_whales(_load("coinlobster_whales.json"), _load("coinlobster_radar.json")))
+    fixture_predictions = merge_predictions(
+        parse_markets(_load("voxodds_crypto.json")),
+        parse_markets(_load("voxodds_economics.json"), macro=True),
+    )
+    fixture_predictions = fixture_predictions.model_copy(update={
+        "attribution": ATTRIBUTION,
+        "markets": [
+            {**market, "band": "unknown", "band_label": "", "band_score": None,
+             "flags": [], "band_reason": "Execution quality is not rated by the public feed."}
+            for market in fixture_predictions.markets
+        ],
+    })
     return {
         "futures": _mark(parse_binance(_load("binance_funding.json"), _load("binance_oi.json"), _load("binance_oi_hist.json"),
                                        _load("binance_ls.json"), _load("binance_taker.json"))),
@@ -78,8 +90,7 @@ def fixture_context() -> dict:
         "calendar": _mark(parse_calendar(_load("ff_calendar_thisweek.json"))),
         "news": _mark(_fixture_news()),
         "metals": _mark(parse_gold(_load("goldprice_xau.json"))),
-        "predictions": _mark(merge_predictions(parse_markets(_load("voxodds_crypto.json")),
-                                               parse_markets(_load("voxodds_economics.json"), macro=True))),
+        "predictions": _mark(fixture_predictions),
         "macro": _mark(_fixture_macro()),
         "cot": _mark(parse_cot(_load("cftc_cot_btc_cme.json"),
                                int(datetime(2026, 10, 10, tzinfo=timezone.utc).timestamp() * 1000))),

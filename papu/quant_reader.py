@@ -245,7 +245,7 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
 
         bundle = qf_horizons.build_horizon_bundle(m, now_ms, store=qf_store)
         try:
-            raw_order_book = qf_store.book_report()
+            raw_order_book = qf_store.book_report(now_ms=now_ms, spot=m.spot.last)
         except Exception:
             raw_order_book = None
         audits, previous = {}, {}

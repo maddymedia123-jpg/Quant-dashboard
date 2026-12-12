@@ -1956,6 +1956,10 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         if existing and existing.get("available"):
             status = str(existing.get("plan_status") or existing.get("status") or "")
             if status.upper() == "SUPERSEDED":
+                if horizon in ("1w", "1M"):
+                    bundle[horizon] = json_safe_copy(existing)
+                    locked_horizons.add(horizon)
+                    continue
                 continuations.add(horizon)
             else:
                 bundle[horizon] = json_safe_copy(existing)
@@ -2133,7 +2137,8 @@ def build_daily_decision(bundle: dict[str, dict], market, store,
 
     active_traps = (store.traps(status="active", limit=10)
                     if store is not None and hasattr(store, "traps") else [])
-    book = store.book_report() if store is not None and hasattr(store, "book_report") else None
+    book = (store.book_report(now_ms=now_ms, spot=spot)
+            if store is not None and hasattr(store, "book_report") else None)
     depth = (book or {}).get("depth") or {}
     book_bias = None
     try:

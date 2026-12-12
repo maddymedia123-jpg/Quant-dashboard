@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import pathlib
 import sqlite3
@@ -1010,6 +1011,8 @@ class Store:
 
     # ---- the order-book report (core.book_metrics), written by the worker, read by the dashboard ----
     BOOK_REPORTS_KEPT = 48
+    BOOK_REPORT_MAX_AGE_MS = 24 * 60 * 60_000
+    BOOK_REPORT_MAX_SPOT_DEVIATION = 0.15
 
     def put_book_report(self, ts_ms: int, payload: dict) -> None:
         """Keep the latest scoop/sweep report, and the last BOOK_REPORTS_KEPT before it."""
@@ -1020,14 +1023,47 @@ class Store:
                                "ORDER BY ts_ms DESC LIMIT ?)", (self.BOOK_REPORTS_KEPT,))
             self._conn.commit()
 
-    def book_report(self) -> dict | None:
-        """The latest report, with its `ts_ms`; None before the worker has written one."""
+    def book_report(self, now_ms: int | None = None,
+                    spot: float | None = None) -> dict | None:
+        """Return the newest fresh, spot-consistent report; purge invalid rows when writable."""
+        now = int(now_ms if now_ms is not None else time.time() * 1000)
+        try:
+            reference = float(spot) if spot is not None else None
+        except (TypeError, ValueError):
+            reference = None
+        if reference is not None and (reference <= 0 or not math.isfinite(reference)):
+            reference = None
         with self._lock:
-            r = self._conn.execute("SELECT ts_ms, payload FROM book_reports ORDER BY ts_ms DESC LIMIT 1").fetchone()
-        if not r:
-            return None
-        payload = _load_json(r["payload"])
-        return {**payload, "ts_ms": int(r["ts_ms"])} if isinstance(payload, dict) else None
+            rows = _rows(self._conn.execute(
+                "SELECT ts_ms, payload FROM book_reports ORDER BY ts_ms DESC"))
+            invalid = []
+            latest = None
+            for row in rows:
+                ts_ms = int(row["ts_ms"])
+                payload = _load_json(row.get("payload"))
+                depth = payload.get("depth") if isinstance(payload, dict) else None
+                mid = depth.get("mid", payload.get("mid")) if isinstance(depth, dict) else (
+                    payload.get("mid") if isinstance(payload, dict) else None)
+                try:
+                    mid = float(mid) if mid is not None else None
+                except (TypeError, ValueError):
+                    mid = None
+                stale = now - ts_ms > self.BOOK_REPORT_MAX_AGE_MS
+                outlier = (
+                    reference is not None and mid is not None
+                    and (not math.isfinite(mid)
+                         or abs(mid - reference) / reference > self.BOOK_REPORT_MAX_SPOT_DEVIATION)
+                )
+                if stale or outlier or not isinstance(payload, dict):
+                    invalid.append(ts_ms)
+                    continue
+                if latest is None:
+                    latest = {**payload, "ts_ms": ts_ms}
+            if invalid and not self.readonly:
+                for ts_ms in invalid:
+                    self._conn.execute("DELETE FROM book_reports WHERE ts_ms=?", (ts_ms,))
+                self._conn.commit()
+        return latest
 
     def market_alerts_recent(self, limit: int = 20) -> list[dict]:
         """The newest alerts first, whether or not they were sent (the MCP server's recent_alerts)."""

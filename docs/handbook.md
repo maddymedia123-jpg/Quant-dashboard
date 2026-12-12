@@ -41,7 +41,7 @@ dash, never a number. Whichever provider answered is named in the sidebar.
 | Economic calendar (high-impact USD prints) | Forex Factory, the current week's file (Sunday to Saturday; no next-week file is published), cached 30 minutes | Event window on every desk, event regime (election / FOMC), macro window trigger, Quant Forecast chop windows, Pulse (High and Medium prints) |
 | Headlines | CoinDesk and Cointelegraph RSS plus the cryptocurrency.cv aggregator (14 publishers) | Macro & News screen, narratives in the agents' context, Pulse |
 | Gold | goldprice.dev | Macro & News |
-| Prediction markets | Polymarket via VoxOdds, with execution-quality bands | Macro & News, Fed odds in the Pulse |
+| Prediction markets | Polymarket's public Gamma API; execution quality is unrated | Macro & News, Fed odds in the Pulse |
 | US yields and the funds rate | FRED, falling back to the US Treasury daily curve for the yields and the New York Fed's own JSON for the funds rate (FRED refuses Streamlit Cloud) | Macro & News, agents' macro read. FRED's weekly broad dollar index shows when FRED answers; the daily index is the reconstructed one below |
 | BTC dominance (roadmap item 10, 5 Nov) | CoinGecko `/global`; the share's 24-hour and 7-day change from the dashboard's own samples, one per worker pass | Macro & News, agents' macro read |
 | USD/JPY and the yen carry (roadmap item 10, 5 Nov) | ECB reference rates via frankfurter.dev; the Bank of Japan policy rate is hand-set (`BOJ_POLICY_RATE_PCT`), never guessed | Macro & News, agents' macro read |
@@ -221,9 +221,8 @@ card on the Macro & News screen and a field in every agent's macro read:
   the worker's `.env` on the VM and as a top-level Streamlit secret. Until it is set the card says "not
   set" and the carry gap (US funds rate minus BoJ) is left out rather than guessed; the read then rests
   on the pace of USD/JPY alone.
-- *US election odds.* Parked: VoxOdds answers 404 for its Politics markets and Polymarket's own API is
-  not reachable from the hosts, so there is no feed to build on. The Prediction markets row above is
-  unchanged.
+- *US election odds.* Still excluded from the prediction panel; that panel only filters and shows crypto
+  and macro markets from Polymarket's public Gamma API.
 
 **Roadmap item 11, the dollar index reconstructed (your Section 10 "Real-Time DXY", live 5 November).** ICE's
 DXY has no free feed and FRED's broad dollar index is weekly and refused on the dashboard host. But DXY is a
@@ -490,7 +489,7 @@ report runs and are not stored, so there is nothing to read back. See section 9.
 | Election-day fix 4: the Pulse names the scheduled prints | Live 5 Nov: regime first, last day's High prints with their read, next day's High and Medium prints (section 3) |
 | Election-day fix 5: cascade reversal confirmation | Live 5 Nov: the warning names the level and the confirming close; REVERSAL CONFIRMED on the anchor candle's close beyond the day's average price; 8h / 12h repeat windows (section 3) |
 | Election-day fix 6: scheduled agent runs | Live 5 Nov: the worker runs the Director + Live war room 15 min after a High-impact USD print and after a day-plan invalidation; once per trigger, 30 min apart, six a day at most (section 3) |
-| Roadmap item 10: four macro feeds | Live 5 Nov: 2-year minus funds rate (FRED, New York Fed fallback) with the ±25 bp read; BTC dominance (CoinGecko, change from own samples); USD/JPY yen carry (ECB via frankfurter.dev, BoJ rate hand-set); election odds parked, VoxOdds 404 (section 3) |
+| Roadmap item 10: four macro feeds | Live 5 Nov: 2-year minus funds rate (FRED, New York Fed fallback) with the ±25 bp read; BTC dominance (CoinGecko, change from own samples); USD/JPY yen carry (ECB via frankfurter.dev, BoJ rate hand-set); election odds remain excluded (section 3) |
 | Roadmap item 11: dollar index reconstructed | Live 5 Nov: ICE's DXY formula on the ECB's six daily rates, a day behind and within a few tenths; 1% week = spike or slide; spike + bitcoin up 3% between the same dates = false-breakout signal (section 3) |
 | Roadmap item 12: Director 4-hour zone vs 24-hour horizon | Live 5 Nov: framing computed in code (price in the day's range, which day edges the 4-hour range reaches), the Director's sentences on it, the plan checked against the day's edges (tactical / needs the edge taken / at the edge) (section 3) |
 | MCP exposes the 4-horizon plans 1 Dec: horizon_plans and horizon_plan | Live 1 Dec. Hammad's 4-horizon Quant Forecast (30 Nov) writes one anchored plan per 4h, 1d, 1w and 1M window to a new table and scores it at the window's close: direction, high, low, invalidation held, volatility tier, and the mistake named. The MCP had no tool for it; only the 4-hour alert text leaked through recent_alerts. Two tools now cover it. horizon_plans lists the windows newest first in brief (origin, projected high, low and close with their clocks, 68% and 95% ranges, invalidation, tier, structure, the three-line directive, trade zones, outcome) with a per-horizon record of the scored rows; horizon_plan returns the window that holds now in full, the whole stored payload. First live read at 16:54 UTC: 4h has 6 plans, 5 scored, direction right on 4, high reached on 2, low on none, invalidation held on 4. The 1d, 1w and 1M windows are on their first plan, unscored. The guide names both tools and the two new alert kinds. Not exposed because nothing persists them: the gravity engine's reads (rendered live), the trader-memory and recon-memory files (not present on the VM), and the horizon forecasts table (empty). The MCP connector in a chat shows the new tools after it reconnects. |

@@ -49,11 +49,11 @@ def test_the_book_report_is_rewritten_every_five_minutes_not_every_pass(monkeypa
                                                                 "depth": {"bid_025": 1.0, "ask_025": 2.0}, "stamp": now_ms})
     s, r = Store(":memory:"), pipeline.PassResult()
     worker.book_report(s, 1_000_000, r)
-    assert s.book_report()["ts_ms"] == 1_000_000
+    assert s.book_report(now_ms=1_000_000)["ts_ms"] == 1_000_000
     worker.book_report(s, 1_000_000 + 60_000, r)
-    assert s.book_report()["ts_ms"] == 1_000_000, "a minute later: the stored report stands"
+    assert s.book_report(now_ms=1_060_000)["ts_ms"] == 1_000_000, "a minute later: the stored report stands"
     worker.book_report(s, 1_000_000 + worker.BOOK_REPORT_GAP_MS, r)
-    assert s.book_report()["ts_ms"] == 1_000_000 + worker.BOOK_REPORT_GAP_MS
+    assert s.book_report(now_ms=1_000_000 + worker.BOOK_REPORT_GAP_MS)["ts_ms"] == 1_000_000 + worker.BOOK_REPORT_GAP_MS
     assert r.problems == []
     s.close()
 
@@ -76,6 +76,26 @@ def test_one_pass_runs_the_page_steps_and_sends_nothing_on_fixture_data(monkeypa
     assert set(r.verdicts) == {"live", "intraday", "weekly", "monthly"}, r.problems
     assert not r.problems, r.problems
     assert FakeDispatcher.sent == [], "fixture data is not the market: never sent"
+
+
+def test_worker_cycle_backfills_the_missing_active_hour_mid_hour(monkeypatch):
+    from core import qf_horizons
+    from tests.test_qf_horizons import _market
+
+    market = _market()
+    latest_15m = int(market.spot.frames["15m"]["timestamp"].iloc[-1])
+    now_ms = latest_15m + 20 * 60_000
+    opened, _ = qf_horizons.window_bounds("1h", now_ms)
+    store = Store(":memory:")
+    monkeypatch.setattr(worker, "_offline", lambda: True)
+
+    result = worker.one_pass(store, now_ms=now_ms, market=market)
+
+    row = store.qf_horizon_plan("1h", opened)
+    assert row is not None and row["status"] in ("SCENARIO A ACTIVE", "SCENARIO B ACTIVE")
+    assert row["window_close_ms"] > now_ms
+    assert not any("horizon audit" in problem for problem in result.problems), result.problems
+    store.close()
 
 
 def test_two_senders_claim_each_market_alert_once(two_stores):

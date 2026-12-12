@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 import streamlit as st
@@ -687,13 +688,23 @@ def calendar_html(m: MarketSnapshot, now_ms: int, limit: int = 8) -> str:
 FEED_NAMES = {"spot": "price"}   # the snapshot keeps its old name in code; it is the perp first now
 
 
+def _feed_error_text(error) -> str:
+    text = str(error or "unavailable").strip().splitlines()[0]
+    if "HTTPStatusError" in text:
+        status = re.search(r"\b([45]\d\d)\s+[A-Za-z ]+", text)
+        if status:
+            return f"HTTP {status.group(1)}"
+    text = re.sub(r"https?://\S+", "provider endpoint", text)
+    return text[:120]
+
+
 def data_status_html(m: MarketSnapshot) -> str:
     """One row per feed: a square status mark, the feed, and where it came from - filled when the feed
     answered, hollow when it did not, so a dead feed is visible without relying on colour."""
     rows = []
     for name in MarketSnapshot.SOURCES:
         s = getattr(m, name)
-        detail = str(s.error).strip() if getattr(s, "error", None) else ""
+        detail = _feed_error_text(s.error) if getattr(s, "error", None) else ""
         src_text = str(s.source) + (f" · unavailable · {detail}" if not s.available else (f" · {detail}" if detail else ""))
         src = html.escape(src_text)
         rows.append(f"<div class='ti-feed{'' if s.available else ' off'}'><span class='dot'></span>"
@@ -1688,7 +1699,7 @@ def news_html(news, now_ms: int, limit: int = 12, topic: str | None = None) -> s
     word used in passing - so the card says so rather than letting "high impact" read as a verdict."""
     if not getattr(news, "available", False):
         return card_html("News", f"<p class='muted'>No headline feed: "
-                                 f"{html.escape(str(getattr(news, 'error', '') or 'unavailable'))}.</p>",
+                                 f"{html.escape(_feed_error_text(getattr(news, 'error', '')))}.</p>",
                          "neutral")
     headlines = list(getattr(news, "headlines", []) or [])
     high = [h for h in headlines if h.get("impact") == "high"]
@@ -1698,7 +1709,7 @@ def news_html(news, now_ms: int, limit: int = 12, topic: str | None = None) -> s
             + (f" · <span class='ti-chip down'>{len(high)} high-impact</span>" if high else "")
             + (f" · showing {html.escape(topic)}" if topic else "") + "</p>")
     if getattr(news, "error", None):
-        body += (f"<p class='muted'>Partial feed: {html.escape(str(news.error))[:160]} - the count above "
+        body += (f"<p class='muted'>Partial feed: {html.escape(_feed_error_text(news.error))} - the count above "
                  "is what did arrive, not everything published.</p>")
     # the high-impact headlines are pinned above the latest ones: counted over the whole feed but listed
     # newest first, they fell below the cut whenever the last hour was quiet, and the count named stories
@@ -1822,7 +1833,7 @@ def predictions_html(preds, now_ms: int, asset: str | None = None, limit: int = 
     if not getattr(preds, "available", False):
         return card_html("Prediction markets",
                          f"<p class='muted'>No odds feed: "
-                         f"{html.escape(str(getattr(preds, 'error', '') or 'unavailable'))}.</p>", "neutral")
+                         f"{html.escape(_feed_error_text(getattr(preds, 'error', '')))}.</p>", "neutral")
     markets = list(getattr(preds, "markets", []) or [])
     if asset:
         markets = [m for m in markets if asset in (m.get("assets") or [])]
@@ -3025,6 +3036,12 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     """Master overview for a dedicated 1h/4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
         if str((sim or {}).get("plan_status") or "").upper() == "SUPERSEDED":
+            if str((sim or {}).get("horizon") or "") in ("1w", "1M"):
+                return card_html(
+                    "Horizon master overview",
+                    "<p class='muted'>The stored weekly/monthly anchor is unavailable; "
+                    "no mid-window recalculation was applied.</p>",
+                )
             return card_html(
                 "Horizon master overview",
                 "<p class='muted'>Re-anchoring... Active levels will appear as soon as the "
@@ -3035,7 +3052,8 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     from core.qf_alerts import at_label
     money = lambda x: fmt_num(x, 0, "$") if x is not None else "—"  # noqa: E731
     scenario_state = str(sim.get("plan_status") or "SCENARIO A ACTIVE")
-    reanchoring = bool(sim.get("continuation"))
+    long_anchor = str(sim.get("horizon") or "") in ("1w", "1M")
+    reanchoring = bool(sim.get("continuation")) and not long_anchor
     if scenario_state.upper() == "SUPERSEDED":
         now = int(now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000)
         outcome = sim.get("outcome") or {}
@@ -3047,7 +3065,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
         )
         if now < int(sim.get("window_close_ms") or 0) and not invalidated:
             scenario_state = "SCENARIO A ACTIVE"
-            reanchoring = True
+            reanchoring = not long_anchor
     scenario_b_active = scenario_state.upper().startswith("SCENARIO B")
     active_view = sim.get("active_scenario_view") or {}
     summary_sim = sim
@@ -3580,6 +3598,10 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
         (_, ks), (_, ke) = _clock(n["start_ms"]), _clock(n["end_ms"])
         regime = str(n.get("window_direction") or plan.get("regime") or "neutral").upper()
         direction = "RANGE" if regime == "NEUTRAL" else regime
+        master_direction = str(plan.get("directional_regime") or "").upper()
+        if (plan.get("exact_target_horizon") == "1d"
+                and master_direction in ("BULLISH", "BEARISH")):
+            direction = master_direction
         path_text = n.get("path_text") or "Projected path details are unavailable for this window."
         invalidation = plan.get("invalidation") or {}
         invalid_text = " / ".join(f"{side} {money(value)}" for side, value in invalidation.items()) or "—"

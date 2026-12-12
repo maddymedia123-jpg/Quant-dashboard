@@ -482,7 +482,7 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
             self.reads.append((horizon, window_open_ms))
             raise AssertionError("Papu must not replay a stored horizon plan")
 
-        def book_report(self):
+        def book_report(self, now_ms=None, spot=None):
             return {"available": True, "depth": {"imbalance_025": -0.2}, "sweeps": []}
 
     t_ms = 1_700_000_000_000

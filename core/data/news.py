@@ -253,8 +253,9 @@ async def _aggregator(client: httpx.AsyncClient, url: str) -> list[dict]:
 
 
 def _reason(e: BaseException) -> str:
-    """str(ReadTimeout()) is empty - the most likely failure produced a blank reason on screen."""
-    return f"{type(e).__name__}: {e}".strip(": ")
+    """Keep provider errors useful without leaking response URLs into the UI."""
+    status = blocklist.status_code(e)
+    return f"HTTP {status}" if status is not None else type(e).__name__
 
 
 async def fetch_news(client: httpx.AsyncClient) -> NewsSnapshot:
@@ -273,9 +274,10 @@ async def fetch_news(client: httpx.AsyncClient) -> NewsSnapshot:
     ok_sources: list[str] = []
     for (name, _), outcome in zip(legs, results):
         if isinstance(outcome, BaseException):
-            if not blocklist.note_failure(name, outcome):    # a refusal is logged once, by the blocklist
-                log.warning("news source %s unavailable: %s", name, outcome)
-            problems.append(f"{name}: {_reason(outcome)}")
+            reason = _reason(outcome)
+            if not blocklist.note_failure(name, outcome):
+                log.warning("news source %s unavailable (%s)", name, reason)
+            problems.append(f"{name}: {reason}")
         elif outcome:
             collected.append(outcome)
             ok_sources.append(name)

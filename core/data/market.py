@@ -85,7 +85,7 @@ async def fetch_context(client: httpx.AsyncClient | None = None) -> dict:
         _guard(fetch_calendar(client), CalendarSnapshot, "forexfactory"),
         _guard(fetch_news(client), NewsSnapshot, "rss"),
         _guard(fetch_gold(client), MetalsSnapshot, "goldprice.dev"),
-        _guard(fetch_predictions(client), PredictionSnapshot, "voxodds"),
+        _guard(fetch_predictions(client), PredictionSnapshot, "polymarket"),
         _guard(fetch_macro(client), MacroSnapshot, "fred"),
         _guard(fetch_cot(client), COTSnapshot, "cftc"),
         _guard(fetch_taker_flow(client), TakerFlowSnapshot, "gate.io"),

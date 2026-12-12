@@ -222,21 +222,27 @@ def test_one_half_of_the_odds_feed_failing_is_degraded_and_named():
     assert not pr.merge(down, down).available
 
 
-def test_both_categories_are_requested():
+def test_public_gamma_board_is_requested_once_and_execution_quality_stays_unrated():
     seen = []
 
     class T(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request):
-            seen.append(request.url.params["category"])
-            body = _econ() if request.url.params["category"] == "Economics" else \
-                json.loads((FX / "voxodds_crypto.json").read_text(encoding="utf-8"))
+            seen.append(request)
+            body = [
+                {"id": "btc", "question": "Will Bitcoin reach $100k?",
+                 "outcomes": ["Yes", "No"], "outcomePrices": ["0.4", "0.6"]},
+                {"id": "fed", "question": "Will the Fed cut rates this year?",
+                 "outcomes": ["Yes", "No"], "outcomePrices": ["0.7", "0.3"]},
+            ]
             return httpx.Response(200, json=body, request=request)
 
     async def go():
         async with httpx.AsyncClient(transport=T()) as c:
             return await pr.fetch_predictions(c)
     s = asyncio.run(go())
-    assert sorted(seen) == ["Crypto", "Economics"] and s.tradeable("MACRO") and s.tradeable("BTC")
+    assert len(seen) == 1 and seen[0].url.host == "gamma-api.polymarket.com"
+    assert {market["id"] for market in s.markets} == {"btc", "fed"}
+    assert not s.tradeable("MACRO") and not s.tradeable("BTC")
 
 
 # ---------- what the agents and the page get ----------

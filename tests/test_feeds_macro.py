@@ -16,7 +16,7 @@ import pathlib
 import httpx
 import pytest
 
-from core.data import metals, news, prediction
+from core.data import blocklist, metals, news, prediction
 from core.data.types import MetalsSnapshot, NewsSnapshot, PredictionSnapshot
 
 FX = pathlib.Path(__file__).parent / "fixtures"
@@ -26,6 +26,13 @@ NOW = 1_759_000_000_000
 def load(name):
     raw = (FX / name).read_text(encoding="utf-8")
     return json.loads(raw) if name.endswith(".json") else raw
+
+
+@pytest.fixture(autouse=True)
+def reset_feed_cooldowns():
+    blocklist.reset()
+    yield
+    blocklist.reset()
 
 
 # ---------- news ----------
@@ -352,6 +359,26 @@ def test_a_nan_volume_does_not_become_a_number():
     assert snap.markets[0]["volume_24h"] is None
 
 
+def test_public_gamma_markets_are_filtered_and_execution_quality_is_not_invented():
+    snap = prediction.parse_gamma_markets([
+        {"id": "btc", "slug": "btc-market", "question": "Will Bitcoin reach $100k?",
+         "outcomes": '["No", "Yes"]', "outcomePrices": '["0.65", "0.35"]',
+         "volume24hr": "1200", "liquidity": "400"},
+        {"id": "fed", "question": "Will the Fed cut rates this year?",
+         "outcomes": ["Yes", "No"], "outcomePrices": ["0.7", "0.3"]},
+        {"id": "dota", "question": "Will Team A win the Dota match?",
+         "outcomes": ["Yes", "No"], "outcomePrices": ["0.8", "0.2"]},
+    ])
+
+    assert snap.available and snap.source == "polymarket"
+    assert [market["id"] for market in snap.markets] == ["btc", "fed"]
+    assert snap.markets[0]["probability"] == 0.35
+    assert snap.markets[0]["assets"] == ["BTC"]
+    assert snap.markets[1]["assets"] == ["MACRO"]
+    assert all(market["band"] == "unknown" for market in snap.markets)
+    assert snap.tradeable() == []
+
+
 @pytest.mark.parametrize("payload,reason", [
     ({}, "no markets array"),
     ({"markets": "lots"}, "no markets array"),
@@ -369,16 +396,26 @@ def test_a_dead_odds_endpoint_is_unavailable_not_an_exception():
     assert not snap.available and snap.markets == []
 
 
-def test_the_requests_ask_for_named_categories_never_the_whole_board():
-    """Unfiltered, the board returns Dota matches. Crypto, plus Economics for the Fed and macro odds."""
+def test_prediction_requests_use_the_public_gamma_api_and_filter_the_board():
     seen = []
 
     def handler(request: httpx.Request):
-        seen.append(request.url.params.get("category"))
-        return httpx.Response(200, json=load("voxodds_crypto.json"))
+        seen.append(request)
+        return httpx.Response(200, json=[{
+            "id": "btc", "question": "Will Bitcoin reach $100k?",
+            "outcomes": ["Yes", "No"], "outcomePrices": ["0.4", "0.6"],
+        }])
 
-    _run(prediction.fetch_predictions(httpx.AsyncClient(transport=httpx.MockTransport(handler))))
-    assert sorted(seen) == ["Crypto", "Economics"]
+    snap = _run(prediction.fetch_predictions(
+        httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    assert snap.available and len(seen) == 1
+    request = seen[0]
+    assert request.url.host == "gamma-api.polymarket.com"
+    assert request.url.path == "/markets"
+    assert request.url.params["active"] == "true"
+    assert request.url.params["closed"] == "false"
+    assert request.url.params["limit"] == str(prediction.MAX_MARKETS)
+    assert "voxodds.com" not in str(request.url)
 
 
 def test_the_gold_request_uses_the_singular_parameter():

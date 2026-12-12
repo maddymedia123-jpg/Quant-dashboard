@@ -523,6 +523,39 @@ def test_daily_master_plan_aligns_to_active_directional_1d_plan():
     assert "Active 1D exact destination: $91" in qf_alerts.plan_headline(plan, now_ms=plan["created_ms"])
 
 
+def test_aligned_daily_bias_is_read_only_and_controls_timeline_confluence_labels():
+    from core import quant_forecast as qf
+
+    plan = _daily_plan()
+    start = plan["created_ms"]
+    plan["hours"] = [
+        {"t_ms": start + (index + 1) * HOUR, "phase": "normal",
+         "sigma_pct": 0.1, "sigma_full_pct": 0.2, "median": 100.0,
+         "mult": 1.0}
+        for index in range(24)
+    ]
+    plan["projected_candles"] = [
+        {"t_ms": start + (index + 1) * HOUR, "open": 100.0, "high": 100.2,
+         "low": 99.8, "close": 100.0}
+        for index in range(24)
+    ]
+    original = json.loads(json.dumps(plan))
+    sim = {
+        "available": True, "directional_regime": "bearish",
+        "exact_target_price": 91.25,
+        "projected_high": {"price": 105.0, "t_ms": start + HOUR},
+        "projected_low": {"price": 90.0, "t_ms": start + 8 * HOUR},
+        "invalidation": {"above": 108.0},
+    }
+
+    displayed = json.loads(json.dumps(plan))
+    assert qf.align_plan_to_horizon(displayed, sim)
+    assert plan == original
+    rendered = panels.qf_timeline_html(displayed, start + HOUR)
+    assert "Confluence direction:</strong> BEARISH" in rendered
+    assert "Confluence direction:</strong> RANGE" not in rendered
+
+
 def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
     from core import qf_tree
 
@@ -1565,12 +1598,13 @@ def test_monthly_active_view_uses_locked_close_as_exact_target_and_hides_superse
     card = panels.qf_horizon_overview_html(sim, now_ms=now_ms)
     assert "Window status: <strong>SCENARIO A ACTIVE</strong>" in card
     assert "Window status: <strong>SUPERSEDED</strong>" not in card
-    assert "Re-anchoring..." in card
+    assert "Re-anchoring..." not in card
 
     fallback = panels.qf_horizon_overview_html({
         "available": False, "horizon": "1M", "plan_status": "SUPERSEDED",
     }, now_ms=now_ms)
-    assert "Re-anchoring..." in fallback
+    assert "Re-anchoring..." not in fallback
+    assert "no mid-window recalculation" in fallback
 
 
 def test_horizon_sync_audit_and_nearest_opposing_parent_bridge():
@@ -1903,30 +1937,30 @@ def test_legacy_daily_horizon_anchor_is_not_rewritten_mid_window():
     store.close()
 
 
-def test_superseded_weekly_plan_is_not_reanchored_mid_window(monkeypatch):
+@pytest.mark.parametrize("horizon", ["1w", "1M"])
+def test_superseded_long_horizon_plan_is_not_reanchored_mid_window(monkeypatch, horizon):
     from core import qf_selfaudit
     from core.store import Store
 
     market = _market()
     now = 1_700_100_000_000
-    opened, closed = qf_horizons.window_bounds("1w", now)
+    opened, closed = qf_horizons.window_bounds(horizon, now)
     market.spot.last = 125_000.0
-    for horizon in ("1w", "1M"):
-        rebuilt = qf_horizons.build_horizon(
-            horizon, market, now, continuation=True)
-        assert rebuilt["available"] is False
-        assert "cannot be continued" in rebuilt["reason"]
+    rebuilt = qf_horizons.build_horizon(horizon, market, now, continuation=True)
+    assert rebuilt["available"] is False
+    assert "cannot be continued" in rebuilt["reason"]
     store = Store(":memory:")
     plan_id = store.put_qf_horizon_plan(
-        "1w", opened, closed, opened, 0,
-        {"available": True, "origin": 100.0, "directional_regime": "bullish",
-         "exact_target_price": 110.0, "invalidation": {"below": 90.0}},
+        horizon, opened, closed, opened, 0,
+        {"available": True, "horizon": horizon, "origin": 100.0,
+         "directional_regime": "bullish", "exact_target_price": 110.0,
+         "invalidation": {"below": 90.0}, "step_breakdown": [{"close": 110.0}]},
         status="SUPERSEDED")
     monkeypatch.setattr(
         qf_horizons, "build_horizon_bundle",
         lambda *_args, **_kwargs: pytest.fail("an existing anchor must not be rebuilt"))
     row = qf_selfaudit.ensure_horizon_plan(
-        store, market, "1w", now,
+        store, market, horizon, now,
         prebuilt_payload={"available": False})
 
     assert row["id"] == plan_id
@@ -1934,8 +1968,78 @@ def test_superseded_weekly_plan_is_not_reanchored_mid_window(monkeypatch):
     assert row["status"] == "SUPERSEDED"
     assert row["payload"]["origin"] == 100.0
     assert row["payload"]["exact_target_price"] == 110.0
+    assert row["payload"]["invalidation"] == {"below": 90.0}
+    assert row["payload"]["step_breakdown"] == [{"close": 110.0}]
     assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
     store.close()
+
+
+def test_missing_current_one_hour_window_is_backfilled_mid_hour():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    market = _market()
+    latest_15m = int(market.spot.frames["15m"]["timestamp"].iloc[-1])
+    now_ms = latest_15m + 20 * 60_000
+    opened, _ = qf_horizons.window_bounds("1h", now_ms)
+    store = Store(":memory:")
+
+    row = qf_selfaudit.ensure_horizon_plan(store, market, "1h", now_ms)
+
+    assert row is not None and row["status"] == "SCENARIO A ACTIVE"
+    assert row["window_open_ms"] == opened
+    assert store.qf_horizon_plan("1h", opened)["id"] == row["id"]
+    store.close()
+
+
+def test_superseded_current_one_hour_plan_gets_a_new_active_version_mid_hour():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    market = _market()
+    latest_15m = int(market.spot.frames["15m"]["timestamp"].iloc[-1])
+    now_ms = latest_15m + 20 * 60_000
+    opened, closed = qf_horizons.window_bounds("1h", now_ms)
+    store = Store(":memory:")
+    old_id = store.put_qf_horizon_plan(
+        "1h", opened, closed, opened, 0,
+        {"available": True, "horizon": "1h", "origin": 100.0,
+         "directional_regime": "neutral"},
+        status="SUPERSEDED",
+    )
+
+    active = qf_selfaudit.ensure_horizon_plan(store, market, "1h", now_ms)
+
+    assert active is not None and active["id"] != old_id
+    assert active["version"] == 1 and active["status"] == "SCENARIO A ACTIVE"
+    assert active["payload"]["continuation"] is True
+    store.close()
+
+
+@pytest.mark.parametrize("horizon", ["1w", "1M"])
+def test_superseded_long_anchor_is_not_continued_by_bundle(monkeypatch, horizon):
+    market = _market()
+    now_ms = 1_700_100_000_000
+    frozen = {
+        "available": True, "horizon": horizon, "origin": 100.0,
+        "exact_target_price": 110.0, "invalidation": {"below": 90.0},
+        "step_breakdown": [{"close": 110.0}], "continuation": False,
+        "plan_status": "SUPERSEDED",
+    }
+
+    def build_short(name, *_args, **_kwargs):
+        assert name != horizon
+        return {"available": False, "horizon": name}
+
+    monkeypatch.setattr(qf_horizons, "build_horizon", build_short)
+    bundle = qf_horizons.build_horizon_bundle(
+        market, now_ms, existing_horizons={horizon: frozen})
+
+    assert bundle[horizon]["origin"] == 100.0
+    assert bundle[horizon]["exact_target_price"] == 110.0
+    assert bundle[horizon]["invalidation"] == {"below": 90.0}
+    assert bundle[horizon]["step_breakdown"] == [{"close": 110.0}]
+    assert bundle[horizon]["continuation"] is False
 
 
 @pytest.mark.parametrize("horizon", ["1w", "1M"])

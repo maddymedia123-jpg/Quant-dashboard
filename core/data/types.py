@@ -312,7 +312,7 @@ class MarketSnapshot(BaseModel):
     calendar: CalendarSnapshot = Field(default_factory=lambda: CalendarSnapshot.unavailable("forexfactory", "not fetched"))
     news: NewsSnapshot = Field(default_factory=lambda: NewsSnapshot.unavailable("rss", "not fetched"))
     metals: MetalsSnapshot = Field(default_factory=lambda: MetalsSnapshot.unavailable("goldprice.dev", "not fetched"))
-    predictions: PredictionSnapshot = Field(default_factory=lambda: PredictionSnapshot.unavailable("voxodds", "not fetched"))
+    predictions: PredictionSnapshot = Field(default_factory=lambda: PredictionSnapshot.unavailable("polymarket", "not fetched"))
     macro: MacroSnapshot = Field(default_factory=lambda: MacroSnapshot.unavailable("fred", "not fetched"))
     cot: COTSnapshot = Field(default_factory=lambda: COTSnapshot.unavailable("cftc", "not fetched"))
     taker_flow: TakerFlowSnapshot = Field(default_factory=lambda: TakerFlowSnapshot.unavailable("gate.io", "not fetched"))

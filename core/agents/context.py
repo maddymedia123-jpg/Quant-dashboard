@@ -142,7 +142,7 @@ def macro_read(m: MarketSnapshot, now_ms: int | None = None) -> dict:
     out["yen_carry"] = _yen(m)
     out["dollar_index"] = _dollar(m)
     out["method"] = ("prints: BTC 1h moves against its own hourly volatility; narratives: headline attention by "
-                     "topic (feed reaches back ~1.5 days); odds: Polymarket via VoxOdds, clean and watch bands only; "
+                     "topic (feed reaches back ~1.5 days); odds: Polymarket public Gamma markets, execution quality unrated; "
                      "rates: US 2y and 10y yields, the funds rate and the broad dollar index with their one-week "
                      "change; delta_2y_read: 2y minus funds rate beyond +25 bp = liquidity contraction, below -25 bp "
                      "= expansion; btc_dominance: share change from own samples, +/-0.5 pp a day is rotation; "

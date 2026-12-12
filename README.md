@@ -63,8 +63,8 @@ Deribit options for max pain, put/call and IV skew, with a live OKX options fall
 failure shown in feed status) · DefiLlama stablecoin supply · alternative.me Fear &
 Greed · Forex Factory weekly economic calendar (high-impact USD prints with forecast/previous; drives the
 macro-window trigger) · CoinDesk and Cointelegraph RSS plus the cryptocurrency.cv aggregator for headlines · goldprice.dev for XAU/USD spot
-(gold only; silver and copper are plan-gated) · Polymarket odds via voxodds.com, with an execution-quality
-band per market · FRED for the dollar index, 10Y and 2Y yields · CFTC Commitments of Traders for
+(gold only; silver and copper are plan-gated) · Polymarket odds via its public Gamma API, with
+execution quality explicitly unrated · FRED for the dollar index, 10Y and 2Y yields · CFTC Commitments of Traders for
 CME Bitcoin futures (Weekly and Monthly tabs only).
 
 Binance and Bybit geo-block US egress, and Streamlit Cloud is US-hosted, which is why Gate.io sits in the
@@ -384,13 +384,10 @@ chosen by calling them, not by reading a directory's Auth column, and each hid s
   plan-gated on the free tier, so only gold is fetched and nothing implies the others are available. The
   feed reports `is_stale` and `computed_at` itself; both are carried through, and a print older than
   half an hour is treated as stale even when the feed calls it fresh.
-- **Prediction markets — Polymarket via `voxodds.com`**. Polymarket's own Gamma API is keyless too, but a
-  top-volume query returns everything (a Dota 2 match, in testing) and says nothing about whether a quote
-  can be filled. VoxOdds filters by category and scores each market's execution quality — `clean`,
-  `watch` or `fragile`, with the flags behind it. That distinction matters: on the recorded sample only
-  13 of 40 crypto markets carried a quote worth quoting. A 6% probability on a market flagged "extreme
-  price" is a printed number, not a forecast, and the panel says so. Attribution ("Data from Polymarket.
-  Powered by VoxOdds") is required by the feed and is rendered, not dropped.
+- **Prediction markets — Polymarket's public Gamma API**. Active markets are sorted by volume and filtered
+  locally to crypto and macro topics. The public feed does not provide execution-quality scoring, so every
+  market is labelled `unknown` and is not counted as tradeable; a probability is not presented as a
+  fillable quote.
 
 - **US rates and the dollar — FRED** (`fredgraph.csv`, keyless): the broad dollar index, the 10-year,
   the 2-year, and the 2s10s spread, each with its own as-of date and a one-week change. *Four traps,

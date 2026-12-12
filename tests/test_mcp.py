@@ -225,7 +225,8 @@ def test_a_read_only_store_serves_the_tools_and_refuses_writes(seeded, tmp_path)
     assert ro.readonly and ro.backend == "sqlite"
     assert mcp_tools.plan_status(ro, now_ms=NOW + H)["active"]["version"] == 0
     assert mcp_tools.recent_alerts(ro, 1)["alerts"][0]["kind"] == "qf_caution"
-    assert ro.report_body()["report_id"] == "TIR1-TEST" and mcp_tools.order_book(ro)["available"]
+    assert (ro.report_body()["report_id"] == "TIR1-TEST"
+            and mcp_tools.order_book(ro, now_ms=NOW)["available"])
     import sqlite3
     with pytest.raises(sqlite3.OperationalError):
         ro.add_market_alert(NOW + 5 * H, "x", "x:1", "no", None)

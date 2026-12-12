@@ -3,8 +3,8 @@
 The worker runs from a Google region in the US. Binance answers 451 there and Bybit 403, and the
 cryptocurrency.cv aggregator answers 403 to it too; none of that changes from one minute to the next, yet
 each pass asked all three again - three failed round trips and three warnings a minute, the same lines
-filling the journal for days. A refusal (403 or 451) now parks the source for BLOCK_MS and says so once;
-a 5xx or a timeout is not a refusal and is retried as before. The state lives in this process, so the
+filling the journal for days. A refusal (403 or 451) parks the source for six hours; rate limits and
+temporary service outages (429 or 503) get a shorter cooldown. The state lives in this process, so the
 worker and a page each learn it for themselves and forget it on restart."""
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ log = logging.getLogger(__name__)
 
 BLOCK_MS = 6 * 3_600_000
 REFUSAL_CODES = (403, 451)
+COOLDOWN_MS = 15 * 60_000
+COOLDOWN_CODES = (429, 503)
 _until: dict[str, int] = {}
+_reason: dict[str, str] = {}
 
 
 def _now() -> int:
@@ -34,24 +37,32 @@ def blocked(name: str, now_ms: int | None = None) -> bool:
         return False
     if (now_ms if now_ms is not None else _now()) >= until:
         del _until[name]
+        _reason.pop(name, None)
         return False
     return True
 
 
 def note_failure(name: str, e: BaseException, now_ms: int | None = None) -> bool:
-    """Record a failure; True when it was a refusal and the source is now parked."""
+    """Park a refusing source or cool down a rate-limited/unavailable one."""
     code = status_code(e)
-    if code not in REFUSAL_CODES:
+    if code in REFUSAL_CODES:
+        duration, reason = BLOCK_MS, "refused this host earlier"
+    elif code in COOLDOWN_CODES:
+        duration, reason = COOLDOWN_MS, f"cooldown after HTTP {code}"
+    else:
         return False
     now = now_ms if now_ms is not None else _now()
-    _until[name] = now + BLOCK_MS
-    log.warning("%s refused this host (HTTP %s): not asked again for %d hours", name, code, BLOCK_MS // 3_600_000)
+    _until[name] = now + duration
+    _reason[name] = reason
+    log.warning("%s unavailable (HTTP %s): not asked again for %d minutes",
+                name, code, duration // 60_000)
     return True
 
 
 def skipped(name: str) -> str:
-    return f"{name}: skipped (refused this host earlier)"
+    return f"{name}: skipped ({_reason.get(name, 'temporarily unavailable earlier')})"
 
 
 def reset() -> None:
     _until.clear()
+    _reason.clear()

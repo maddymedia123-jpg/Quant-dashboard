@@ -350,6 +350,8 @@ def cleanup_broken_audit_rows(store) -> int:
     for row in store.qf_horizon_plans(limit=10000):
         if str(row.get("status") or "").upper() == "SUPERSEDED":
             continue
+        if str(row.get("horizon") or "") in ("1w", "1M"):
+            continue
         payload = row.get("payload") or {}
         window_open_ms = int(row.get("window_open_ms") or 0)
         origin = _audit_origin(payload)
@@ -1251,7 +1253,7 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
 def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
                         daily_plan: dict | None = None,
                         prebuilt_payload: dict | None = None) -> dict | None:
-    """Return this window's immutable anchor, creating it only when no row exists."""
+    """Keep stored long anchors, creating missing plans and recovering superseded short windows."""
     from core import qf_horizons
     m = qf_horizons.sanitize_spot_tick(m, now_ms)
     open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
@@ -1259,11 +1261,20 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     if store is not None:
         previous = store.qf_horizon_plan(horizon, open_ms)
         if previous is not None:
-            return previous
+            status = str(previous.get("status") or "").upper()
+            if status in ("SCENARIO A ACTIVE", "SCENARIO B ACTIVE"):
+                return previous
+            if horizon in ("1w", "1M") or status != "SUPERSEDED":
+                return previous
     if not open_ms <= int(now_ms) < close_ms:
         return previous
     if prebuilt_payload is None:
         existing_horizons = {}
+        if previous is not None:
+            existing_horizons[horizon] = {
+                **(previous.get("payload") or {}),
+                "plan_status": previous.get("status") or "SUPERSEDED",
+            }
         prebuilt_payload = qf_horizons.build_horizon_bundle(
             m, now_ms, daily_plan=daily_plan, store=store,
             existing_horizons=existing_horizons,
@@ -1274,6 +1285,13 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     payload = qf_horizons.json_safe_copy(payload)
     payload["window_open_ms"], payload["window_close_ms"] = open_ms, close_ms
     version = 0
+    if previous is not None and store is not None:
+        versions = store.qf_horizon_plans(horizon=horizon, limit=10000)
+        version = max(
+            (int(row.get("version") or 0) for row in versions
+             if int(row.get("window_open_ms") or 0) == open_ms),
+            default=int(previous.get("version") or 0),
+        ) + 1
     frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
     base_candle = qf_horizons.HORIZONS[horizon].base_candle
     if _horizon_plan_issue(payload, open_ms, frames, base_candle) is not None:
@@ -1281,9 +1299,11 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     if store is None:
         return {"horizon": horizon, "window_open_ms": open_ms, "window_close_ms": close_ms,
                 "version": version, "status": "SCENARIO A ACTIVE", "payload": payload}
-    store.put_qf_horizon_plan(
+    inserted = store.put_qf_horizon_plan(
         horizon, open_ms, close_ms, now_ms, version, payload,
         status="SCENARIO A ACTIVE")
+    if inserted is None:
+        raise RuntimeError(f"Could not persist an active {horizon} horizon plan.")
     active = store.qf_horizon_plan(horizon, open_ms)
     if active is None or str(active.get("status") or "").upper() == "SUPERSEDED":
         raise RuntimeError(f"Could not persist an active {horizon} horizon plan.")
@@ -1788,10 +1808,13 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
         if row is None:
             missing.append(horizon)
         else:
+            status = str(row.get("status") or "").upper()
             existing[horizon] = {
                 **(row.get("payload") or {}),
                 "plan_status": row.get("status") or "SCENARIO A ACTIVE",
             }
+            if (status == "SUPERSEDED" and horizon not in ("1w", "1M")):
+                missing.append(horizon)
     bundle = (qf_horizons.build_horizon_bundle(
         m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store) if missing else {})
     for horizon in order:

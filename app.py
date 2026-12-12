@@ -1403,8 +1403,8 @@ if screen == "macro":
         panels.render(panels.predictions_html(m.predictions, now_ms, asset=_odds_key, limit=10))
     except Exception as e:  # noqa: BLE001
         st.error(f"The odds feed could not be drawn ({type(e).__name__}: {e}).")
-    st.caption("Data from Polymarket. Powered by VoxOdds, which scores whether each quote can be filled. A "
-               "probability on a market flagged fragile is a printed number, not a forecast.")
+    st.caption("Data from Polymarket's public Gamma API. Execution quality is not rated; a probability is "
+               "not evidence that a quote can be filled.")
 
 # ---------- Quant Forecast: the day's computed plan, made and audited by the pass above ----------
 if screen == "qf":
@@ -1517,7 +1517,14 @@ if screen == "qf":
         st.info("No plan for today yet: it needs a live price and about three weeks of hourly candles. "
                 "It is made on the next refresh that has both.")
     else:
-        _qf_plan = _qf_active["payload"]
+        from core import quant_forecast as qf
+        _qf_plan = qf_horizons.json_safe_copy(_qf_active["payload"])
+        _qf_1d_row = _qf_horizon_rows.get("1d")
+        if (_qf_1d_row is not None
+                and str(_qf_1d_row.get("status") or "").upper()
+                in ("SCENARIO A ACTIVE", "SCENARIO B ACTIVE")):
+            qf.align_plan_to_horizon(
+                _qf_plan, _qf_1d_row.get("payload") or {})
         _qf_1d_sim = _qf_bundle.get(
             "1d", {"available": False, "horizon": "1d"})
         _qf_1d_sim["previous_window_verdict"] = qf_selfaudit.previous_window_verdict(
@@ -1549,7 +1556,10 @@ if screen == "qf":
         # on it; once that plan is voided, Scenario B lights up on a second chart below it - with the master
         # overview, the timeline tree and the trade directive on the side; on a phone the panels follow
         _qf_first = _qf_today[0]["payload"] if _qf_today else _qf_plan
-        _qf_scenario_b = _qf_plan["version"] >= 1 and _qf_first is not _qf_plan
+        _qf_scenario_b = (
+            _qf_plan["version"] >= 1
+            and int(_qf_first.get("version") or 0) < int(_qf_plan["version"])
+        )
         _qf_main, _qf_side = st.columns([1.65, 1.35], gap="large")
         with _qf_main:
             if _h1 is not None:
@@ -1599,7 +1609,8 @@ if screen == "qf":
                 st.caption(_qf_problem)
             panels.render(panels.qf_gameplan_html(_qf_plan, _qf_live))
             panels.render(panels.qf_schedule_html(_qf_plan, now_ms))
-            _qf_book = store.book_report() if hasattr(store, "book_report") else None
+            _qf_book = (store.book_report(now_ms=now_ms, spot=m.spot.last)
+                        if hasattr(store, "book_report") else None)
             panels.render(panels.qf_book_html(_qf_book, now_ms))
             _c1, _c2 = st.columns(2, gap="large")
             with _c1:

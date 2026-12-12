@@ -108,7 +108,8 @@ def todays_plan(store, day_utc: str | None = None, now_ms: int | None = None) ->
     status = tier_status(row, sent)
     week = store.qf_week(qf_weekly.week_start(day))
     out = qf_payload.payload(row["payload"], status, rows, sent[-1]["headline"] if sent else "",
-                             qf_alerts.live_record(store), now, None, store.book_report(),
+                             qf_alerts.live_record(store), now, None,
+                             store.book_report(now_ms=now),
                              week=week["payload"] if week else None, self_audit=qf_selfaudit.latest(store, now))
     out["store"] = {"day_utc": _iso(day), "served_from": _row_summary(row),
                     "plans_this_day": [_row_summary(r) for r in rows]}
@@ -362,7 +363,7 @@ def order_book(store, now_ms: int | None = None) -> dict:
     within 0.10 / 0.25 / 0.50 / 1.00 percent, the imbalance), the sweeps and scoops seen in the window,
     and the method that defines them. This is what the Market Pulse reads."""
     now = _now(now_ms)
-    rep = store.book_report()
+    rep = store.book_report(now_ms=now)
     if not rep:
         return {"available": False, "as_of_utc": _iso(now), "reason": "the worker has not written an order-book report yet"}
     rest = {k: v for k, v in rep.items() if k not in ("ts_ms", "as_of_ms")}
