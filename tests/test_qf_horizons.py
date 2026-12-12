@@ -431,8 +431,46 @@ def test_drift_panel_renders_every_factor_with_plan_weights():
     })
 
     assert all(f"<td>{name}</td>" in rendered for name in names)
-    assert rendered.count("<tr>") == 10
+    assert rendered.count("<tr>") == 11
     assert rendered.count("<td>19%</td>") == 3
+
+
+def test_factor_attribution_reconciles_net_and_caps_an_opposing_htf_override(monkeypatch):
+    def fixed_factors(_df, _m, _spec, *_args):
+        score = 0.6
+        return {
+            name: {"score": score, "contribution": score / len(qf_horizons.FACTOR_WEIGHTS)}
+            for name in qf_horizons.FACTOR_WEIGHTS
+        }
+
+    def fixed_velocity(_df, _spec, *_args):
+        return {
+            "velocity_ratio": 1.4, "velocity_side": "DOWN",
+            "live_step_velocity": -0.02, "expected_step_sigma": 0.01,
+            "active_sigma_band": "1.67σ", "velocity_expansion_factor": 1.2,
+        }
+
+    monkeypatch.setattr(qf_horizons, "_factor_scores", fixed_factors)
+    monkeypatch.setattr(qf_horizons, "_velocity_metrics", fixed_velocity)
+    sim = qf_horizons.build_horizon(
+        "1h", _market(), 1_700_100_000_000,
+        higher_tf_context={"4h": {"available": True, "directional_regime": "bearish"}},
+    )
+    attribution = sim["factor_attribution"]
+
+    assert sim["directional_regime"] == "bullish"
+    assert attribution["adjustments"]["strong_consensus_override"] is True
+    assert attribution["adjustments"]["higher_timeframe_clamp"] == 0.0
+    factor_total = sum(
+        round(float(item["contribution"]), 3)
+        for item in attribution["factors"].values()
+    )
+    expected_adjustment = round(round(attribution["net_score"], 3) - factor_total, 3)
+    rendered = panels.qf_drift_attribution_html(sim)
+    assert "HTF Clamp / Drift Bias" in rendered
+    assert "opposing HTF override capped" in rendered
+    assert f"<strong>{expected_adjustment:+.3f}</strong>" in rendered
+    assert round(factor_total + expected_adjustment, 3) == round(attribution["net_score"], 3)
 
 
 def test_daily_timeline_uses_pkt_only():
@@ -453,6 +491,36 @@ def test_daily_timeline_uses_pkt_only():
         "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation"))
     assert "Correlated:" in rendered
     assert "UTC" not in rendered
+
+
+def test_daily_master_plan_aligns_to_active_directional_1d_plan():
+    from core import quant_forecast as qf
+    from core import qf_alerts
+
+    plan = _daily_plan()
+    sim = {
+        "available": True,
+        "directional_regime": "bearish",
+        "exact_target_price": 91.25,
+        "exact_target_time_ms": plan["end_ms"],
+        "exact_target_time_pkt": "05:00 PKT",
+        "projected_high": {"price": 105.0, "t_ms": plan["created_ms"] + HOUR},
+        "projected_low": {"price": 90.0, "t_ms": plan["created_ms"] + 8 * HOUR},
+        "invalidation": {"above": 108.0},
+        "p_scenario_a": 0.72,
+        "p_up": 0.28,
+    }
+
+    assert qf.align_plan_to_horizon(plan, sim)
+    assert plan["regime"] == "bearish"
+    assert plan["directional_regime"] == "BEARISH"
+    assert plan["exact_target_price"] == 91.25
+    assert plan["projected_high"] == sim["projected_high"]
+    assert plan["projected_low"] == sim["projected_low"]
+    assert plan["invalidation"] == sim["invalidation"]
+    assert plan["scenario_a"].startswith("Lower:")
+    assert not qf.align_plan_to_horizon(plan, sim), "unchanged anchors should not cause repeated writes"
+    assert "Active 1D exact destination: $91" in qf_alerts.plan_headline(plan, now_ms=plan["created_ms"])
 
 
 def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
@@ -525,6 +593,9 @@ def test_timeline_paths_slice_each_window_and_use_window_specific_extremes():
     rendered = panels.qf_timeline_html(plan, start)
     assert "Projected path" in rendered
     assert "Projected high:</strong> $110" not in rendered
+    assert rendered.count("Confluence direction:</strong> BULLISH") == 1
+    assert rendered.count("Confluence direction:</strong> RANGE") == 1
+    assert rendered.count("Confluence direction:</strong> BEARISH") == 1
     from core import qf_alerts
 
     alert = qf_alerts.plan_headline(plan, now_ms=start)
@@ -1557,6 +1628,7 @@ def test_sticky_monday_equal_walls_are_described_as_a_gamma_pin():
         "weekly_gex_walls": [50_000.0, 50_000.0],
     })
     assert "Options dealers' primary gamma pin sits at $50,000" in card
+    assert "Weekly dealer walls (put / call · 8-day scope)" in card
     assert "$50,000 below and $50,000 above" not in card
 
 

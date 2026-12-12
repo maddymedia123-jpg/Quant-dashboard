@@ -415,6 +415,11 @@ def plan_headline(plan: dict, live: dict | None = None, title: str = "DAY PLAN",
         lines.append(trap_sentence(plan, trap))
     if plan.get("event_regime"):
         lines.append(f"{plan['event_regime'].get('note')}.")
+    target = plan.get("exact_target_price")
+    if plan.get("exact_target_horizon") == "1d" and target is not None:
+        at = plan.get("exact_target_time_pkt")
+        lines.append(f"Active 1D exact destination: {_money(target)}"
+                     + (f" at {at}" if at else "") + ".")
     lines += [directive_sentence(plan), range_line(plan)]
     from core import qf_tree
     timeline = qf_tree.timeline_tree(
@@ -839,6 +844,7 @@ def _replacement(store, plans: list[dict], prev: dict, hit: dict, h1, price: flo
     new["replaces"] = {"version": prev["version"], "invalidation": hit}
     if m is not None and new.get("regime") != "locked":
         new["quantitative"] = _velocity_context(store, m, now_ms, new)
+        qf.align_plan_to_horizon(new, new["quantitative"])
     return new if _publish(store, new) else None
 
 
@@ -879,6 +885,7 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
         plan["backtest"] = qf.backtest(h1, now_ms)
         plan["preflight"] = pre
         plan["quantitative"] = _velocity_context(store, m, now_ms, plan)
+        qf.align_plan_to_horizon(plan, plan["quantitative"])
         if _publish(store, plan):
             events.append(Event(
                 "qf_plan", _key(plan, "plan"),
@@ -903,10 +910,18 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
                                     invalidated_headline(last["payload"], hit, new), hit.get("close")))
         return events
     plan = active["payload"]
+    window_open, _ = qf_horizons.window_bounds("1d", now_ms)
+    horizon_row = store.qf_horizon_plan("1d", window_open)
+    horizon_sim = ((horizon_row or {}).get("payload") or {})
+    if (horizon_row and "ACTIVE" in str(horizon_row.get("status") or "").upper()
+            and qf.align_plan_to_horizon(plan, horizon_sim)):
+        plan["quantitative"] = horizon_sim
+        store.set_qf_payload(active["id"], plan)
     a = audit(plan, frames, flow.get("15m"), now_ms)
     hit = a["invalidation"]
     if hit is None:
-        if qf.magnitude_scale(plan, h1, flow.get("1h"), now_ms):
+        if (plan.get("exact_target_horizon") != "1d"
+                and qf.magnitude_scale(plan, h1, flow.get("1h"), now_ms)):
             store.set_qf_payload(active["id"], plan)      # the target widened once; the chart's badge follows
         return events + audit_events(plan, a, now_ms, float(price))
     if not store.close_qf_plan(active["id"], "invalidated", json.dumps(hit), now_ms):

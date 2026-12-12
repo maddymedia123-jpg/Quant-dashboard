@@ -113,8 +113,11 @@ def desk_read(a) -> dict:
 
 
 def _plan(report_row: dict | None) -> dict | None:
+    raw_plan = (report_row or {}).get("plan")
+    if not raw_plan or not str(raw_plan).strip():
+        return None
     try:
-        plan = json.loads((report_row or {}).get("plan") or "null")
+        plan = json.loads(raw_plan)
     except (TypeError, ValueError):
         return None
     return plan if plan and plan.get("side") in ("LONG", "SHORT") else None

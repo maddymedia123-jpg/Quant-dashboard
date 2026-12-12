@@ -79,7 +79,11 @@ class BookStore:
     @staticmethod
     def _row(r) -> dict:
         d = dict(r)
-        bids, asks = json.loads(d.pop("levels"))
+        raw_levels = d.pop("levels")
+        if not (raw_levels or "").strip():
+            bids, asks = [], []
+        else:
+            bids, asks = json.loads(raw_levels)
         d["bids"] = [(float(p), float(q)) for p, q in bids]
         d["asks"] = [(float(p), float(q)) for p, q in asks]
         return d

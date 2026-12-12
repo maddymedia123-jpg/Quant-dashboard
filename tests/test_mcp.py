@@ -215,6 +215,10 @@ def test_a_day_without_a_plan_and_a_past_day_are_said_plainly(seeded):
         mcp_tools.parse_day("yesterday", NOW)
 
 
+def test_mcp_json_reader_treats_blank_ledger_values_as_empty():
+    assert mcp_tools._loads(" \n\t", {}) == {}
+
+
 def test_a_read_only_store_serves_the_tools_and_refuses_writes(seeded, tmp_path):
     store, plan = seeded
     ro = Store(tmp_path / "s.sqlite", readonly=True)

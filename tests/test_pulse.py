@@ -128,6 +128,11 @@ def test_a_report_with_a_plan_speaks_from_the_plan():
     assert "expects a move" not in e.headline and "good for" not in e.headline
 
 
+def test_a_blank_report_plan_is_ignored_by_pulse():
+    assert pulse._plan({"plan": " \n\t"}) is None
+    assert pulse._plan({"plan": ""}) is None
+
+
 def test_the_confirmation_names_the_candle_and_the_level_and_where_price_stands():
     plan = dict(PLAN, confirm_timeframe="4h", confirm_close=81_750, taker_ratio_limit=0.9)
     row = {"report_id": "R", "ts_ms": CLOSE, "plan": json.dumps(plan)}

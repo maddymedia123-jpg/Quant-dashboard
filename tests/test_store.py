@@ -81,6 +81,16 @@ def test_anchor_round_trip_and_log(tmp_path):
     assert len(log) == 1 and log[0]["triggers"] == ["funding_flip", "oi_shift"] and log[0]["to_dir"] == "BEARISH"
 
 
+def test_blank_anchor_payload_is_read_as_missing():
+    s = Store(":memory:")
+    with s._lock:
+        s._conn.execute(
+            "INSERT INTO anchors (category, payload, since_ms) VALUES (?, ?, ?)",
+            ("live", " \n\t", 1000),
+        )
+    assert s.get_anchor("live") is None
+
+
 def test_calls_due_and_scoring():
     s = Store(":memory:")
     cid = s.add_call(ts_ms=0, category="live", direction="BULLISH", confidence=0.6, price=100.0, sigma_pct=1.0, horizon_ms=60_000)

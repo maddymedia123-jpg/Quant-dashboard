@@ -258,9 +258,10 @@ def replay(plan: dict, ts_ms: int, frames: dict, flows: dict | None, now_ms: int
 
 def events(report_row: dict | None, frames: dict, flows: dict | None, now_ms: int, price_now: float | None) -> list[Event]:
     """The alert events for the newest plan; old steps are left out as stale."""
-    if not report_row or not report_row.get("plan"):
+    raw_plan = (report_row or {}).get("plan")
+    if not raw_plan or not str(raw_plan).strip():
         return []
-    plan = json.loads(report_row["plan"])
+    plan = json.loads(raw_plan)
     rid = report_row["report_id"]
     out = []
     for s in replay(plan, int(report_row["ts_ms"]), frames, flows, now_ms, price_now):

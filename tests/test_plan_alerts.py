@@ -191,6 +191,10 @@ def test_an_old_watch_is_not_sent_as_news():
     assert ev == []
 
 
+def test_blank_report_plan_is_ignored_by_alert_reader():
+    assert pa.events({"report_id": "blank", "plan": " \n\t"}, {}, None, T0, None) == []
+
+
 def test_the_newest_plan_of_either_pipeline_is_watched(tmp_path):
     """Since 5 November the classic Director writes the same numbers plan, so the newest report that
     carries one is the plan being watched, whichever pipeline wrote it. A report saved without a plan (a

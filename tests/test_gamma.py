@@ -183,6 +183,7 @@ def test_the_bar_names_whose_expiries_it_is_built_from():
     g = {"available": True, "regime": "negative", "horizon_days": 8, "expiries": ["x"], "options_used": 3}
     h = panels.gamma_bar_html(g, 100_000.0, "Weekly")
     assert "Weekly: options settling in the next 8 days" in h and "next 8 days" in h
+    assert "Aggregate chain: all listed expiries" in panels.gamma_bar_html(g, 100_000.0)
     assert "settling" not in panels.gamma_bar_html(g, 100_000.0)
 
 
@@ -195,3 +196,14 @@ def test_a_one_day_desk_says_24_hours_and_walls_on_the_wrong_side_are_explained(
     assert "the call wall ($81,000) is below price" in h and "not as a ceiling or a floor" in h
     usual = dict(g, call_wall=82_000.0, put_wall=81_000.0)
     assert "Note:" not in panels.gamma_bar_html(usual, 81_400.0, "Live Recon")
+
+
+def test_horizon_wall_levels_are_labeled_with_their_expiry_scope():
+    from ui import panels
+
+    rendered = panels.qf_level_odds_html({
+        "available": True, "origin": 80_000.0,
+        "gamma": {"horizon_days": 3, "expiries": ["today", "tomorrow"]},
+        "level_odds": [{"label": "Call Wall", "price": 82_000.0, "p_touch": 0.3}],
+    })
+    assert "Intraday gamma walls: options settling in the next 3 days" in rendered

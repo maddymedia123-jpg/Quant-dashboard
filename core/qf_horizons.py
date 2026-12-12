@@ -31,6 +31,7 @@ SEED = 42
 BAND_LOW, BAND_HIGH = 16.0, 84.0
 STUDENT_DF = 4.5
 SPOT_OUTLIER_LIMIT = 0.15
+STRONG_LOCAL_CONSENSUS = 0.35
 log = logging.getLogger(__name__)
 
 
@@ -2406,9 +2407,12 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     factors = _factor_scores(
         df, m, spec, iv_skew, vp,
         calibration.get("factor_weight_multipliers") or {}, gamma)
-    net_score = sum(f["contribution"] for f in factors.values())
-    net_score = _clip(net_score)
-    net_score = _clip(net_score + drift_bias_adjustment)
+    factor_net_score = sum(f["contribution"] for f in factors.values())
+    clipped_factor_score = _clip(factor_net_score)
+    factor_clip_adjustment = clipped_factor_score - factor_net_score
+    drift_bias_used = _clip(drift_bias_adjustment, -0.15, 0.15)
+    net_score = _clip(clipped_factor_score + drift_bias_used)
+    calibration_drift_contribution = net_score - clipped_factor_score
     higher_bias = _higher_bias_direction(higher_tf_context, horizon)
     velocity_direction = "bullish" if velocity["velocity_side"] == "UP" else "bearish"
     log_velocity = math.log(max(float(velocity["velocity_ratio"]), 1e-6))
@@ -2439,18 +2443,32 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             (1.0 - daily_weight) * math.log(max(velocity_expansion_factor, 1e-6))
             + daily_weight * math.log(daily_expansion))
     velocity_tail_weight = _clip(velocity_sigma_signal, 0.0, 1.0)
+    htf_clamp_adjustment = 0.0
+    velocity_drift_adjustment = 0.0
+    strong_consensus_override = False
     if higher_bias is not None:
-        net_score = math.copysign(max(abs(net_score), 0.20), 1.0 if higher_bias == "bullish" else -1.0)
+        higher_sign = 1.0 if higher_bias == "bullish" else -1.0
+        requested_score = math.copysign(max(abs(net_score), 0.20), higher_sign)
+        strong_consensus_override = (
+            horizon in ("1h", "4h")
+            and abs(factor_net_score) >= STRONG_LOCAL_CONSENSUS
+            and factor_net_score * higher_sign < 0
+        )
+        if not strong_consensus_override:
+            htf_clamp_adjustment = requested_score - net_score
+            net_score = requested_score
     else:
-        net_score = _clip(
-            net_score + velocity_activation
-            * (1.0 if velocity_direction == "bullish" else -1.0) * 0.20)
+        velocity_adjustment = (velocity_activation
+                               * (1.0 if velocity_direction == "bullish" else -1.0) * 0.20)
+        updated_score = _clip(net_score + velocity_adjustment)
+        velocity_drift_adjustment = updated_score - net_score
+        net_score = updated_score
     alignment, drift_scale = _higher_tf_alignment(horizon, net_score, higher_tf_context)
     regime = "bullish" if net_score >= 0.20 else "bearish" if net_score <= -0.20 else "neutral"
     primary_side = velocity["velocity_side"]
     if higher_bias is not None and not counter_trend_pullback:
         primary_side = "UP" if higher_bias == "bullish" else "DOWN"
-    if regime in ("bullish", "bearish"):
+    if regime in ("bullish", "bearish") and not strong_consensus_override:
         regime = "bullish" if primary_side == "UP" else "bearish"
     carry = np.array(sigmas) ** 2
     drift = np.zeros(len(sigmas))
@@ -2810,6 +2828,13 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "weight_multipliers": {
                 name: float(factor.get("weight_multiplier", 1.0))
                 for name, factor in factors.items()
+            },
+            "adjustments": {
+                "factor_clipping": factor_clip_adjustment,
+                "calibration_drift_bias": calibration_drift_contribution,
+                "higher_timeframe_clamp": htf_clamp_adjustment,
+                "velocity": velocity_drift_adjustment,
+                "strong_consensus_override": strong_consensus_override,
             },
             "factors": factors,
         },

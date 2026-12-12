@@ -195,9 +195,10 @@ def score_plans(store, frames: dict, now_ms: int) -> int:
     import json
     n = 0
     for r in store.reports(limit=500):
-        if not r.get("plan") or r.get("plan_scored_ms"):
+        raw_plan = r.get("plan")
+        if not raw_plan or not str(raw_plan).strip() or r.get("plan_scored_ms"):
             continue
-        out = plan_outcome(json.loads(r["plan"]), int(r["ts_ms"]), frames, now_ms)
+        out = plan_outcome(json.loads(raw_plan), int(r["ts_ms"]), frames, now_ms)
         if out != (r.get("plan_outcome") or "open"):
             store.set_plan_outcome(int(r["id"]), out, None if out == "open" else now_ms)
             n += out != "open"

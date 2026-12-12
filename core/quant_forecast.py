@@ -511,6 +511,44 @@ def scenarios(plan: dict) -> tuple[str, str]:
             "A breakout: price holds outside the range and a new plan starts in that direction.")
 
 
+def align_plan_to_horizon(plan: dict, horizon_sim: dict | None) -> bool:
+    """Align the daily master plan's directional levels to its active 1D horizon forecast."""
+    if (not horizon_sim or not horizon_sim.get("available")
+            or plan.get("regime") == "locked"
+            or plan.get("preflight_override")
+            or plan.get("event_regime")):
+        return False
+    regime = str(horizon_sim.get("directional_regime") or "").lower()
+    if regime not in ("bullish", "bearish"):
+        return False
+    high, low = horizon_sim.get("projected_high"), horizon_sim.get("projected_low")
+    invalidation = horizon_sim.get("invalidation")
+    target = horizon_sim.get("exact_target_price")
+    if not isinstance(high, dict) or not isinstance(low, dict) or not invalidation or target is None:
+        return False
+
+    updates = {
+        "regime": regime,
+        "directional_regime": regime.upper(),
+        "projected_high": dict(high),
+        "projected_low": dict(low),
+        "invalidation": dict(invalidation),
+        "exact_target_price": float(target),
+        "exact_target_horizon": "1d",
+        "exact_target_time_ms": horizon_sim.get("exact_target_time_ms"),
+        "exact_target_time_pkt": horizon_sim.get("exact_target_time_pkt"),
+    }
+    for key in ("p_scenario_a", "p_up"):
+        if horizon_sim.get(key) is not None:
+            updates[key] = horizon_sim[key]
+    changed = any(plan.get(key) != value for key, value in updates.items())
+    if not changed:
+        return False
+    plan.update(updates)
+    plan["scenario_a"], plan["scenario_b"] = scenarios(plan)
+    return True
+
+
 def directive(plan: dict, at) -> str:
     """The plain-English game plan, written from the plan's numbers. `at(ms)` formats a time."""
     if plan["regime"] == "locked":

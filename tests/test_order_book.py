@@ -138,3 +138,28 @@ def test_the_worker_writes_the_report_to_the_shared_store_and_the_drawer_shows_i
     assert "not running" in panels.qf_book_html(got, T0 + 30 * M)
     assert "No order-book report yet" in panels.qf_book_html(None, T0)
     store.close()
+
+
+def test_blank_book_report_and_levels_payloads_are_treated_as_empty():
+    from core.store import Store
+
+    store = Store(":memory:")
+    for index, payload in enumerate(("", " \n\t")):
+        with store._lock:
+            store._conn.execute(
+                "INSERT INTO book_reports (ts_ms, payload) VALUES (?, ?)",
+                (T0 + index, payload),
+            )
+        assert store.book_report() is None
+    store.close()
+
+    book_store = BookStore(":memory:")
+    assert book_store.put(book(80_000, T0))
+    with book_store._lock:
+        book_store._conn.execute(
+            "UPDATE book_snapshots SET levels=? WHERE ts_ms=?",
+            (" \t\n", T0),
+        )
+    assert book_store.latest()["bids"] == []
+    assert book_store.latest()["asks"] == []
+    book_store.close()

@@ -133,3 +133,11 @@ def test_a_recorded_report_comes_back_whole_for_the_other_reader():
     # a body that no longer parses is skipped, not raised
     s.add_report("TIR-BAD", 5, "NO_TRAP", 1.0, 1.0, "NEUTRAL", mode="15-agent", payload="{not json")
     assert list(stored_reports(s)) == ["1-agent"]
+
+
+def test_score_plans_skips_blank_ledger_plan_payloads():
+    s = Store(":memory:")
+    s.add_report("TIR-BLANK", 0, "NO_TRAP", 100.0, 1.0, "NEUTRAL", plan=" \n\t")
+
+    from core.accuracy import score_plans
+    assert score_plans(s, {}, 1) == 0

@@ -630,6 +630,33 @@ def test_the_plan_carries_the_write_up_into_the_message_and_the_screen(tmp_path,
     store.close()
 
 
+def test_new_daily_plan_syncs_to_the_active_1d_horizon(tmp_path, monkeypatch):
+    store = Store(tmp_path / "s.sqlite")
+    market = _M(hourly(800, DAY0 - 800 * H, seed=4))
+    horizon_sim = {
+        "available": True, "directional_regime": "bearish",
+        "exact_target_price": 78_500.0, "exact_target_time_ms": DAY0 + qf.DAY_MS,
+        "exact_target_time_pkt": "05:00 PKT",
+        "projected_high": {"price": 82_000.0, "t_ms": DAY0 + 2 * H},
+        "projected_low": {"price": 77_000.0, "t_ms": DAY0 + 12 * H},
+        "invalidation": {"above": 83_000.0},
+    }
+    monkeypatch.setattr(qa, "_velocity_context", lambda *_args: horizon_sim)
+
+    events = qa.run(store, market, DAY0 + 60_000)
+    plan = store.qf_plans(DAY0)[0]["payload"]
+
+    assert events
+    assert plan["regime"] == "bearish"
+    assert plan["exact_target_horizon"] == "1d"
+    assert plan["exact_target_price"] == 78_500.0
+    assert plan["projected_high"] == horizon_sim["projected_high"]
+    assert plan["projected_low"] == horizon_sim["projected_low"]
+    assert plan["invalidation"] == horizon_sim["invalidation"]
+    assert "Active 1D exact destination: $78,500" in events[0].headline
+    store.close()
+
+
 def test_an_active_4h_trap_forces_the_day_neutral_and_the_wire_says_so(tmp_path):
     """Pre-flight (Hammad, 28 Oct): an engineered trap active on the 4h overrides the lean; the top line of
     the plan and the bot's message carry the Trap Agent's word for it."""

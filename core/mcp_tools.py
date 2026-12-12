@@ -238,8 +238,10 @@ def _bool(v):
 def _loads(v, default):
     if isinstance(v, (dict, list)):
         return v
+    if not v or not str(v).strip():
+        return default
     try:
-        return json.loads(v) if v else default
+        return json.loads(v)
     except (TypeError, ValueError):
         return default
 

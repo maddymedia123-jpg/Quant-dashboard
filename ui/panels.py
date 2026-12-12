@@ -2259,13 +2259,14 @@ def gamma_bar_html(g: dict | None, price: float | None = None, desk: str = "") -
     lv = "".join(f"<span><b>{n}</b> {fmt_num(v, 0, '$')}</span>" for n, v in levels)
     n_exp = len(g.get("expiries") or [])
     days = g.get("horizon_days") or 30
-    scope = (f"{desk}: options settling in the next " + ("24 hours" if days == 1 else f"{days:g} days")) if desk else ""
+    scope = (f"{desk}: options settling in the next " + ("24 hours" if days == 1 else f"{days:g} days")) \
+        if desk else f"Aggregate chain: all listed expiries (up to {days:g} days)"
     tip = (f"Net GEX {net_txt} per 1% move, from {g.get('options_used', 0)} options across {n_exp} expiries in the "
            f"next {'24 hours' if days == 1 else f'{days:g} days'}. Assumes the naive dealer sign: calls positive, puts negative. "
            "Real dealer positioning is not published.")
     return (f"<div class='ti-gamma {tone}' title='{html.escape(tip)}'><i class='ti-gamma-mark'></i>"
             f"<span class='ti-gamma-reg'>{label}</span>"
-            + (f"<span class='ti-gamma-scope'>{html.escape(scope)}</span>" if scope else "") +
+            + f"<span class='ti-gamma-scope'>{html.escape(scope)}</span>" +
             f"<span class='ti-gamma-net'>net {net_txt} / 1%{html.escape(side)}</span>"
             f"<span class='ti-gamma-lv'>{lv}</span>"
             f"<span class='ti-gamma-play'>{html.escape(play + _wall_sides(g, price))}</span></div>")
@@ -2760,6 +2761,27 @@ def qf_drift_attribution_html(sim: dict) -> str:
         contribution = float(item.get("contribution", score * weight))
         rows += (f"<tr><td>{html.escape(name)}</td><td>{score:+.2f}</td>"
                  f"<td>{weight:.0%}</td><td><strong>{contribution:+.3f}</strong></td></tr>")
+    displayed_factor_total = sum(
+        round(float(item.get("contribution", float(item.get("score", 0.0))
+                             * float(item.get("weight", 0.0)))), 3)
+        for item in factors.values()
+    )
+    adjustment = round(round(net, 3) - displayed_factor_total, 3)
+    adjustments = attribution.get("adjustments") or {}
+    notes = []
+    if adjustments.get("calibration_drift_bias"):
+        notes.append(f"drift bias {float(adjustments['calibration_drift_bias']):+.3f}")
+    if adjustments.get("factor_clipping"):
+        notes.append(f"factor clipping {float(adjustments['factor_clipping']):+.3f}")
+    if adjustments.get("higher_timeframe_clamp"):
+        notes.append(f"HTF clamp {float(adjustments['higher_timeframe_clamp']):+.3f}")
+    if adjustments.get("velocity"):
+        notes.append(f"velocity {float(adjustments['velocity']):+.3f}")
+    if adjustments.get("strong_consensus_override"):
+        notes.append("opposing HTF override capped; strong local consensus retained")
+    detail = f"<span class='muted'>{html.escape('; '.join(notes))}</span>" if notes else ""
+    rows += (f"<tr><td>HTF Clamp / Drift Bias</td><td>—</td><td>—</td>"
+             f"<td><strong>{adjustment:+.3f}</strong> {detail}</td></tr>")
     body = (f"<p class='ti-wire-head'><strong>Directional drift</strong> {chip(regime, tone)} "
             f"<span class='muted'>Net {net:+.3f}</span></p>"
             "<table><thead><tr><th>Factor</th><th>Score</th><th>Weight</th><th>Contribution</th></tr></thead>"
@@ -2782,7 +2804,18 @@ def qf_level_odds_html(sim: dict) -> str:
             f"<td>{'$' + format(price, ',.2f')}</td>"
             f"<td>{distance:+.2f}%</td><td><strong>{probability:.1%}</strong></td></tr>"
         )
-    body = ("<table><thead><tr><th>Level</th><th>Price</th><th>Distance</th><th>Touch probability</th></tr></thead>"
+    gamma = sim.get("gamma") or {}
+    days = gamma.get("horizon_days")
+    if days is None:
+        scope = "Level source: horizon-specific options snapshot"
+    else:
+        gamma_scope = "Live / 24-hour" if days <= 1 else \
+            "Intraday" if days <= 3 else "Weekly" if days <= 8 else "Aggregate"
+        expiry_window = "24 hours" if days == 1 else f"{days:g} days"
+        scope = (f"{gamma_scope} gamma walls: options settling in the next {expiry_window} "
+                 f"({len(gamma.get('expiries') or [])} expiries)")
+    body = (f"<p class='muted'>{html.escape(scope)}</p>"
+            "<table><thead><tr><th>Level</th><th>Price</th><th>Distance</th><th>Touch probability</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>")
     if not rows:
         body = "<p class='muted'>No structural levels are available from the current feed.</p>"
@@ -3481,6 +3514,11 @@ def qf_wire_html(plan: dict, status: str = "on track", trap: str | None = None, 
              + "</div>")
     if windows_line(plan):
         body += f"<p class='muted'>{html.escape(windows_line(plan))}</p>"
+    if plan.get("exact_target_horizon") == "1d" and plan.get("exact_target_price") is not None:
+        at = plan.get("exact_target_time_pkt")
+        body += (f"<p class='muted'>Active 1D exact destination: "
+                 f"{money(plan['exact_target_price'])}"
+                 + (f" at {html.escape(str(at))}" if at else "") + "</p>")
     mg = plan.get("magnitude")
     if mg:
         body += (f"<p class='muted'>Target widened {money(mg['from'])} → {money(mg['to'])} ({html.escape(mg['level'])}) "
@@ -3540,7 +3578,7 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
         ) + "</ol></div>"
     for n in nodes:
         (_, ks), (_, ke) = _clock(n["start_ms"]), _clock(n["end_ms"])
-        regime = str(plan.get("regime") or "neutral").upper()
+        regime = str(n.get("window_direction") or plan.get("regime") or "neutral").upper()
         direction = "RANGE" if regime == "NEUTRAL" else regime
         path_text = n.get("path_text") or "Projected path details are unavailable for this window."
         invalidation = plan.get("invalidation") or {}
@@ -3604,7 +3642,8 @@ def qf_monday_html(week: dict | None, horizon_plan: dict | None = None,
             f"<p class='ti-wire-line'>{html.escape(week.get('macro_baseline_summary', ''))}</p>"
             "<div class='ti-grid3'>"
             + _kv("Baseline floor / ceiling", f"{money(base.get('floor'))} / {money(base.get('ceiling'))}")
-            + _kv("Dealer walls (put / call)", f"{money(put_wall)} / {money(call_wall)}")
+            + _kv("Weekly dealer walls (put / call · 8-day scope)",
+                 f"{money(put_wall)} / {money(call_wall)}")
             + _kv("Weekly view flips", money(week.get("invalidation")) if week.get("invalidation") else "—", "down")
             + "</div>")
     if put_wall is not None and call_wall is not None and float(put_wall) == float(call_wall):

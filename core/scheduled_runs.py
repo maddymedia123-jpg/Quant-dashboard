@@ -78,10 +78,13 @@ def _in_force(store) -> str:
         return "No plan is in force."
     plan = r.get("plan") or {}
     if isinstance(plan, str):                 # store.reports() hands the column back as JSON text
-        try:
-            plan = json.loads(plan)
-        except ValueError:
+        if not plan.strip():
             plan = {}
+        else:
+            try:
+                plan = json.loads(plan)
+            except ValueError:
+                plan = {}
     side = str(plan.get("side") or "").upper()
     if side in ("SHORT", "LONG") and plan.get("zone_low") is not None and plan.get("zone_high") is not None:
         return (f"The last plan (report {r.get('report_id')}, {_plan_word(side)} ${float(plan['zone_low']):,.0f}–"

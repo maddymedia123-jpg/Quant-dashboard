@@ -180,6 +180,13 @@ def _rows(cur) -> list[dict]:
     return [dict(r) for r in cur.fetchall()]
 
 
+def _load_json(raw, empty=None):
+    """Decode stored JSON while treating missing and whitespace-only ledger values as empty."""
+    if raw is None or not str(raw).strip():
+        return empty
+    return json.loads(raw)
+
+
 def _qf_json(value: Any) -> str:
     from core.qf_horizons import json_safe_copy
     return json.dumps(json_safe_copy(value), allow_nan=False)
@@ -459,7 +466,10 @@ class Store:
     def get_anchor(self, category: str) -> dict | None:
         with self._lock:
             r = self._conn.execute("SELECT payload, since_ms FROM anchors WHERE category=?", (category,)).fetchone()
-        return {"payload": json.loads(r["payload"]), "since_ms": int(r["since_ms"])} if r else None
+        if not r:
+            return None
+        payload = _load_json(r["payload"])
+        return {"payload": payload, "since_ms": int(r["since_ms"])} if payload is not None else None
 
     def set_anchor(self, category: str, payload: dict, since_ms: int) -> None:
         with self._lock:
@@ -478,7 +488,7 @@ class Store:
         with self._lock:
             rows = _rows(self._conn.execute("SELECT * FROM anchor_log ORDER BY ts_ms DESC, id DESC LIMIT ?", (int(limit),)))
         for r in rows:
-            r["triggers"] = json.loads(r["triggers"])
+            r["triggers"] = _load_json(r["triggers"], [])
         return rows
 
     # ---- calls ----
@@ -552,10 +562,10 @@ class Store:
             return None
         d = dict(r)
         try:
-            d["payload"] = json.loads(d["payload"])
+            d["payload"] = _load_json(d["payload"])
         except (TypeError, ValueError):
             return None
-        return d
+        return d if d["payload"] is not None else None
 
     def latest_report_payloads(self) -> dict[str, dict]:
         """The newest report of each pipeline that was saved whole: {mode: {report_id, ts_ms, mode, payload}}.
@@ -671,7 +681,9 @@ class Store:
         if not r:
             return None
         d = dict(r)
-        d["payload"] = json.loads(d["payload"])
+        d["payload"] = _load_json(d["payload"])
+        if d["payload"] is None:
+            return None
         return d
 
     def live_anchors(self, limit: int = 20, category: str = "live") -> list[dict]:
@@ -733,7 +745,7 @@ class Store:
                 "WHERE a.category=? AND a.window_close_ms <= ? AND s.window_open_ms IS NULL "
                 "ORDER BY a.window_open_ms", (category, now_ms)))
         for r in rows:
-            r["payload"] = json.loads(r["payload"])
+            r["payload"] = _load_json(r["payload"], {})
         return rows
 
     def scored_windows(self, category: str = "live", limit: int = 50) -> list[dict]:
@@ -744,7 +756,7 @@ class Store:
                 "ON a.category = s.category AND a.window_open_ms = s.window_open_ms "
                 "WHERE s.category=? ORDER BY s.window_open_ms DESC LIMIT ?", (category, limit)))
         for r in rows:
-            r["payload"] = json.loads(r["payload"])
+            r["payload"] = _load_json(r["payload"], {})
         return rows
 
     # ---- TRAP desk: a declared trap is anchored until price settles it ----
@@ -848,7 +860,7 @@ class Store:
         with self._lock:
             rows = _rows(self._conn.execute(sql, tuple(args)))
         for r in rows:
-            r["plan"] = json.loads(r["plan"]) if r.get("plan") else {}
+            r["plan"] = _load_json(r.get("plan"), {})
         return rows
 
     def trade(self, trade_id: int) -> dict | None:
@@ -857,7 +869,7 @@ class Store:
         if not r:
             return None
         d = dict(r)
-        d["plan"] = json.loads(d["plan"]) if d.get("plan") else {}
+        d["plan"] = _load_json(d.get("plan"), {})
         return d
 
     def touch_trade(self, trade_id: int, now_ms: int) -> None:
@@ -1012,7 +1024,10 @@ class Store:
         """The latest report, with its `ts_ms`; None before the worker has written one."""
         with self._lock:
             r = self._conn.execute("SELECT ts_ms, payload FROM book_reports ORDER BY ts_ms DESC LIMIT 1").fetchone()
-        return {**json.loads(r["payload"]), "ts_ms": int(r["ts_ms"])} if r else None
+        if not r:
+            return None
+        payload = _load_json(r["payload"])
+        return {**payload, "ts_ms": int(r["ts_ms"])} if isinstance(payload, dict) else None
 
     def market_alerts_recent(self, limit: int = 20) -> list[dict]:
         """The newest alerts first, whether or not they were sent (the MCP server's recent_alerts)."""
@@ -1148,8 +1163,8 @@ class Store:
     @staticmethod
     def _qf_row(r: dict) -> dict:
         out = dict(r)
-        out["payload"] = json.loads(out["payload"]) if out.get("payload") else {}
-        out["outcome"] = json.loads(out["outcome"]) if out.get("outcome") else None
+        out["payload"] = _load_json(out.get("payload"), {})
+        out["outcome"] = _load_json(out.get("outcome"))
         return out
 
     def put_qf_week(self, plan: dict) -> bool:
@@ -1166,7 +1181,7 @@ class Store:
         if not r:
             return None
         out = dict(r)
-        out["payload"] = json.loads(out["payload"])
+        out["payload"] = _load_json(out["payload"], {})
         return out
 
     def put_qf_plan(self, plan: dict) -> int | None:
@@ -1185,7 +1200,8 @@ class Store:
         """Rewrite a plan's payload (the AI's write-up is added after the row exists, so a second process
         finds the row and does not build or write the plan again)."""
         with self._lock:
-            self._conn.execute("UPDATE qf_plans SET payload=? WHERE id=?", (json.dumps(plan), int(plan_id)))
+            self._conn.execute("UPDATE qf_plans SET regime=?, payload=? WHERE id=?",
+                               (str(plan["regime"]), json.dumps(plan), int(plan_id)))
             self._conn.commit()
 
     def qf_plans(self, day_ms: int | None = None, limit: int = 60) -> list[dict]:
@@ -1252,8 +1268,8 @@ class Store:
         if not rows:
             return None
         row = dict(rows[0])
-        row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
-        row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+        row["payload"] = _load_json(row.get("payload"), {})
+        row["outcome"] = _load_json(row.get("outcome"))
         return row
 
     def qf_horizon_plans(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
@@ -1267,8 +1283,8 @@ class Store:
                     "SELECT * FROM qf_horizon_plans "
                     "ORDER BY window_open_ms DESC, horizon, version DESC LIMIT ?", (int(limit),)))
         for row in rows:
-            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
-            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+            row["payload"] = _load_json(row.get("payload"), {})
+            row["outcome"] = _load_json(row.get("outcome"))
         return rows
 
     def supersede_qf_horizon_plan_versions(self, horizon: str,
@@ -1309,8 +1325,8 @@ class Store:
         out = {}
         for row in rows:
             row.pop("snapshot_rank", None)
-            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
-            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+            row["payload"] = _load_json(row.get("payload"), {})
+            row["outcome"] = _load_json(row.get("outcome"))
             out[row["horizon"]] = row
         return out
 
@@ -1320,8 +1336,8 @@ class Store:
                 "SELECT * FROM qf_horizon_plans WHERE window_close_ms<=? AND scored_ms IS NULL "
                 "ORDER BY window_close_ms, horizon, version", (int(now_ms),)))
         for row in rows:
-            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
-            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+            row["payload"] = _load_json(row.get("payload"), {})
+            row["outcome"] = _load_json(row.get("outcome"))
         return rows
 
     def update_qf_horizon_plan(self, plan_id: int, status: str, now_ms: int,
@@ -1333,8 +1349,8 @@ class Store:
                 existing_rows = _rows(self._conn.execute(
                     "SELECT outcome FROM qf_horizon_plans WHERE id=?", (int(plan_id),)))
                 existing_outcome = (
-                    json.loads(existing_rows[0]["outcome"])
-                    if existing_rows and existing_rows[0].get("outcome") else {})
+                    _load_json(existing_rows[0].get("outcome"), {})
+                    if existing_rows else {})
                 if not isinstance(existing_outcome, dict):
                     existing_outcome = {}
                 merged_outcome = {**existing_outcome, **outcome}
@@ -1400,7 +1416,7 @@ class Store:
         with self._lock:
             rows = _rows(self._conn.execute(query, args))
         for row in rows:
-            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else {}
+            row["outcome"] = _load_json(row.get("outcome"), {})
         return rows
 
     def qf_calibration_state(self, horizon: str) -> dict | None:
@@ -1411,7 +1427,7 @@ class Store:
             return None
         row = dict(rows[0])
         row["factor_multipliers"] = (
-            json.loads(row["factor_multipliers"]) if row.get("factor_multipliers") else {})
+            _load_json(row.get("factor_multipliers"), {}))
         return row
 
     def put_qf_calibration_state(self, horizon: str, factor_multipliers: dict,
@@ -1485,7 +1501,7 @@ class Store:
         decoded = dict(row)
         for key in ("payload", "outcome", "confluences"):
             raw = decoded.get(key)
-            decoded[key] = json.loads(raw) if raw else (None if key == "outcome" else {})
+            decoded[key] = _load_json(raw, None if key == "outcome" else {})
         return decoded
 
     def score_qf_daily_decision(self, decision_id: int, outcome: dict,
@@ -1511,8 +1527,8 @@ class Store:
         out = []
         for row in rows:
             item = dict(row)
-            item["payload"] = json.loads(item["payload"]) if item.get("payload") else {}
-            item["outcome"] = json.loads(item["outcome"]) if item.get("outcome") else None
+            item["payload"] = _load_json(item.get("payload"), {})
+            item["outcome"] = _load_json(item.get("outcome"))
             out.append(item)
         return out
 
@@ -1538,7 +1554,7 @@ class Store:
         out = []
         for row in rows:
             item = dict(row)
-            item["payload"] = json.loads(item["payload"]) if item.get("payload") else {}
+            item["payload"] = _load_json(item.get("payload"), {})
             out.append(item)
         return out
 
